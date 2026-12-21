@@ -1,10 +1,17 @@
 from fastapi import FastAPI
 from .database import test_connection
+from .auth.router import router as auth_router
+from .eval.router import router as eval_router
+from .restaurants.router import router as restaurants_router
 app = FastAPI(
     title="Twiggy Genie",
     description="AI-powered food ordering commerce API",
     version="1.0.0"
     )
+
+app.include_router(auth_router)
+app.include_router(eval_router)
+app.include_router(restaurants_router)
 
 @app.get("/")
 def root():
