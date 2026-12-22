@@ -1,0 +1,178 @@
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
+
+from backend.app.models.cart import Cart, CartItem
+from backend.app.models.dish import Dish
+from backend.app.models.restaurant import Restaurant
+from backend.app.models.user import User
+from backend.app.services.dietary_guardrails import GuardrailViolation, validate_dish_for_user
+from backend.app.services.opening_hours import is_restaurant_open
+
+
+MAX_ITEM_QUANTITY = 99
+
+
+class CartError(ValueError):
+    def __init__(self, status_code: int, detail: str):
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(detail)
+
+
+def _owned_cart_statement(user_id: int):
+    return (
+        select(Cart)
+        .where(Cart.user_id == user_id)
+        .options(selectinload(Cart.restaurant), selectinload(Cart.items).selectinload(CartItem.dish))
+    )
+
+
+def get_cart(db: Session, user: User) -> Cart | None:
+    return db.scalar(_owned_cart_statement(user.id))
+
+
+def _get_or_create_cart(db: Session, user: User, restaurant: Restaurant) -> Cart:
+    # Lock the user row so concurrent first additions for this user serialize on PostgreSQL.
+    db.scalar(select(User).where(User.id == user.id).with_for_update())
+    cart = db.scalar(_owned_cart_statement(user.id).with_for_update())
+    if cart is None:
+        cart = Cart(user_id=user.id, restaurant_id=restaurant.id)
+        db.add(cart)
+        db.flush()
+    return cart
+
+
+def _authoritative_user(db: Session, user: User) -> User:
+    authoritative = db.scalar(select(User).where(User.id == user.id).with_for_update())
+    if authoritative is None or not authoritative.is_active:
+        raise CartError(401, "Could not validate credentials.")
+    return authoritative
+
+
+def _subtotal(cart: Cart, replacement: tuple[str, int] | None = None) -> Decimal:
+    total = Decimal("0")
+    for item in cart.items:
+        quantity = replacement[1] if replacement and item.dish_id == replacement[0] else item.quantity
+        total += Decimal(item.dish.price) * quantity
+    return total
+
+
+def _ensure_budget(user: User, subtotal: Decimal) -> None:
+    if subtotal > Decimal(user.budget):
+        raise CartError(422, f"Cart subtotal ({subtotal:.2f}) exceeds your budget ({user.budget:.2f}).")
+
+
+def _dish_and_restaurant(db: Session, user: User, dish_id: str) -> tuple[Dish, Restaurant]:
+    dish = db.scalar(select(Dish).where(Dish.id == dish_id))
+    if dish is None:
+        raise CartError(404, "Dish not found.")
+    restaurant = db.scalar(select(Restaurant).where(Restaurant.id == dish.restaurant_id))
+    if restaurant is None:
+        raise CartError(404, "Dish restaurant not found.")
+    if not is_restaurant_open(restaurant.open_hours, restaurant.is_open):
+        raise CartError(422, "Cannot add items from a closed restaurant.")
+    try:
+        validate_dish_for_user(user, dish)
+    except GuardrailViolation as exc:
+        raise CartError(422, exc.message) from None
+    return dish, restaurant
+
+
+def add_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
+    if quantity <= 0 or quantity > MAX_ITEM_QUANTITY:
+        raise CartError(422, f"Quantity must be between 1 and {MAX_ITEM_QUANTITY}.")
+    user = _authoritative_user(db, user)
+    dish, restaurant = _dish_and_restaurant(db, user, dish_id)
+    try:
+        cart = _get_or_create_cart(db, user, restaurant)
+        if cart.items and cart.restaurant_id != restaurant.id:
+            raise CartError(409, "Your cart contains items from another restaurant. Clear it before switching restaurants.")
+        existing = next((item for item in cart.items if item.dish_id == dish.id), None)
+        new_quantity = (existing.quantity if existing else 0) + quantity
+        if new_quantity > MAX_ITEM_QUANTITY:
+            raise CartError(422, f"A dish quantity cannot exceed {MAX_ITEM_QUANTITY}.")
+        subtotal = _subtotal(cart) + Decimal(dish.price) * quantity
+        _ensure_budget(user, subtotal)
+        if existing:
+            existing.quantity = new_quantity
+        else:
+            cart.restaurant_id = restaurant.id
+            cart.items.append(CartItem(dish_id=dish.id, quantity=quantity))
+        db.commit()
+    except CartError:
+        db.rollback()
+        raise
+    except IntegrityError:
+        db.rollback()
+        raise CartError(409, "Cart changed concurrently. Please retry the request.") from None
+    return db.scalar(_owned_cart_statement(user.id))
+
+
+def update_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
+    if quantity <= 0 or quantity > MAX_ITEM_QUANTITY:
+        raise CartError(422, f"Quantity must be between 1 and {MAX_ITEM_QUANTITY}.")
+    user = _authoritative_user(db, user)
+    cart = db.scalar(_owned_cart_statement(user.id).with_for_update())
+    item = next((item for item in cart.items if item.dish_id == dish_id), None) if cart else None
+    if item is None:
+        raise CartError(404, "Cart item not found.")
+    dish, restaurant = _dish_and_restaurant(db, user, dish_id)
+    if cart.restaurant_id != restaurant.id:
+        raise CartError(409, "Dish does not belong to this cart's restaurant.")
+    try:
+        _ensure_budget(user, _subtotal(cart, (dish_id, quantity)))
+        item.quantity = quantity
+        db.commit()
+    except CartError:
+        db.rollback()
+        raise
+    return db.scalar(_owned_cart_statement(user.id))
+
+
+def remove_item(db: Session, user: User, dish_id: str) -> Cart:
+    user = _authoritative_user(db, user)
+    cart = db.scalar(_owned_cart_statement(user.id).with_for_update())
+    item = next((item for item in cart.items if item.dish_id == dish_id), None) if cart else None
+    if item is None:
+        raise CartError(404, "Cart item not found.")
+    cart.items.remove(item)
+    db.commit()
+    return db.scalar(_owned_cart_statement(user.id))
+
+
+def clear_cart(db: Session, user: User) -> None:
+    user = _authoritative_user(db, user)
+    cart = db.scalar(select(Cart).where(Cart.user_id == user.id).with_for_update())
+    if cart is not None:
+        db.delete(cart)
+        db.commit()
+
+
+def cart_response(cart: Cart | None, user: User) -> dict:
+    if cart is None:
+        return {
+            "cart_id": None, "restaurant": None, "items": [],
+            "subtotal": Decimal("0"), "budget": Decimal(user.budget),
+        }
+    items = [
+        {
+            "dish_id": item.dish.id,
+            "name": item.dish.name,
+            "quantity": item.quantity,
+            "unit_price": Decimal(item.dish.price),
+            "line_total": Decimal(item.dish.price) * item.quantity,
+        }
+        for item in cart.items
+    ]
+    return {
+        "cart_id": cart.id,
+        "restaurant": {"id": cart.restaurant.id, "name": cart.restaurant.name},
+        "items": items,
+        "subtotal": sum((item["line_total"] for item in items), Decimal("0")),
+        "budget": Decimal(user.budget),
+        "created_at": cart.created_at,
+        "updated_at": cart.updated_at,
+    }

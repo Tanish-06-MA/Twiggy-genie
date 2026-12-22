@@ -2,5 +2,6 @@
 from backend.app.models.restaurant import Restaurant
 from backend.app.models.dish import Dish
 from backend.app.models.user import User
+from backend.app.models.cart import Cart, CartItem
 
-__all__ = ["Restaurant", "Dish", "User"]
+__all__ = ["Restaurant", "Dish", "User", "Cart", "CartItem"]
