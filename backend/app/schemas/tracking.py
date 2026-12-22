@@ -1,0 +1,16 @@
+from datetime import datetime
+from decimal import Decimal
+
+from pydantic import BaseModel
+
+from backend.app.schemas.cart import CartItemResponse, CartRestaurantResponse
+
+
+class OrderTrackingResponse(BaseModel):
+    order_id: int
+    restaurant: CartRestaurantResponse
+    items: list[CartItemResponse]
+    subtotal: Decimal
+    status: str
+    created_at: datetime
+    cancelled_at: datetime | None

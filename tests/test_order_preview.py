@@ -10,7 +10,7 @@ from sqlalchemy.pool import StaticPool
 from backend.app.auth.dependencies import get_current_user
 from backend.app.database import Base, get_db
 from backend.app.main import app
-from backend.app.models import Cart, Dish, OrderConfirmation, Restaurant, User
+from backend.app.models import Cart, CartItem, Dish, Order, OrderConfirmation, OrderItem, Restaurant, User
 from backend.app.services.order_preview import ConfirmationError, validate_confirmation
 
 
@@ -71,6 +71,18 @@ def order_api():
 
 def _add_item(client: TestClient, dish_id: str = "D001", quantity: int = 2):
     return client.post("/api/cart/items", json={"dish_id": dish_id, "quantity": quantity})
+
+
+def _preview_confirmation(client: TestClient) -> str:
+    return client.post("/api/orders/preview").json()["confirmation_id"]
+
+
+def _place_test_order(client: TestClient) -> int:
+    assert _add_item(client).status_code == 200
+    confirmation_id = _preview_confirmation(client)
+    response = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert response.status_code == 201
+    return response.json()["order_id"]
 
 
 def test_valid_preview_returns_current_items_and_totals(order_api):
@@ -181,3 +193,251 @@ def test_preview_requires_authentication(order_api):
     app.dependency_overrides.pop(get_current_user)
     response = client.post("/api/orders/preview")
     assert response.status_code == 401
+
+
+def test_place_order_persists_snapshots_consumes_confirmation_and_clears_cart(order_api):
+    client, sessions, _ = order_api
+    assert _add_item(client).status_code == 200
+    confirmation_id = _preview_confirmation(client)
+    response = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert response.status_code == 201
+    body = response.json()
+    assert body["order_id"] > 0
+    assert body["restaurant"] == {"id": "R001", "name": "Preview Place"}
+    assert body["items"][0]["dish_id"] == "D001"
+    assert body["items"][0]["name"] == "Rice"
+    assert body["items"][0]["quantity"] == 2
+    assert Decimal(body["subtotal"]) == Decimal("200")
+    assert body["status"] == "placed"
+    with sessions() as db:
+        order = db.get(Order, body["order_id"])
+        item = db.scalar(select(OrderItem).where(OrderItem.order_id == order.id))
+        confirmation = db.scalar(
+            select(OrderConfirmation).where(OrderConfirmation.confirmation_id == confirmation_id)
+        )
+        assert order.restaurant_id == "R001"
+        assert order.restaurant_name == "Preview Place"
+        assert order.subtotal == Decimal("200")
+        assert item.dish_id == "D001"
+        assert item.dish_name == "Rice"
+        assert item.unit_price == Decimal("100")
+        assert item.line_total == Decimal("200")
+        assert confirmation.used is True
+        assert confirmation.cart_id is None
+        assert db.scalar(select(Cart).where(Cart.user_id == 1)) is None
+
+
+def test_place_order_requires_authentication(order_api):
+    client, _, _ = order_api
+    app.dependency_overrides.pop(get_current_user)
+    response = client.post("/api/orders", json={"confirmation_id": "invalid"})
+    assert response.status_code == 401
+
+
+def test_place_order_rejects_invalid_confirmation(order_api):
+    client, _, _ = order_api
+    response = client.post("/api/orders", json={"confirmation_id": "00000000-0000-0000-0000-000000000000"})
+    assert response.status_code == 409
+    assert "invalid" in response.json()["detail"].lower()
+
+
+def test_place_order_rejects_confirmation_for_another_user(order_api):
+    client, _, set_user = order_api
+    _add_item(client)
+    confirmation_id = _preview_confirmation(client)
+    set_user(2)
+    response = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert response.status_code == 409
+    assert "does not belong" in response.json()["detail"].lower()
+
+
+def test_place_order_rejects_expired_confirmation(order_api):
+    client, sessions, _ = order_api
+    _add_item(client)
+    confirmation_id = _preview_confirmation(client)
+    with sessions() as db:
+        confirmation = db.scalar(
+            select(OrderConfirmation).where(OrderConfirmation.confirmation_id == confirmation_id)
+        )
+        confirmation.expires_at = datetime.utcnow() - timedelta(seconds=1)
+        db.commit()
+    response = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert response.status_code == 409
+    assert "expired" in response.json()["detail"].lower()
+
+
+def test_place_order_rejects_reused_confirmation(order_api):
+    client, _, _ = order_api
+    _add_item(client)
+    confirmation_id = _preview_confirmation(client)
+    assert client.post("/api/orders", json={"confirmation_id": confirmation_id}).status_code == 201
+    response = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert response.status_code == 409
+    assert "already been used" in response.json()["detail"].lower()
+
+
+def test_place_order_rejects_cart_changed_after_preview(order_api):
+    client, _, _ = order_api
+    _add_item(client)
+    confirmation_id = _preview_confirmation(client)
+    assert _add_item(client, quantity=1).status_code == 200
+    response = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert response.status_code == 409
+    assert "invalidated" in response.json()["detail"].lower()
+
+
+def test_place_order_rejects_empty_cart_without_consuming_confirmation(order_api):
+    client, sessions, _ = order_api
+    _add_item(client)
+    confirmation_id = _preview_confirmation(client)
+    with sessions() as db:
+        db.query(CartItem).delete()
+        db.commit()
+    response = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert response.status_code == 409
+    assert "empty" in response.json()["detail"].lower()
+    with sessions() as db:
+        confirmation = db.scalar(
+            select(OrderConfirmation).where(OrderConfirmation.confirmation_id == confirmation_id)
+        )
+        assert confirmation.used is False
+        assert confirmation.invalidated is False
+        assert db.scalar(select(Order).where(Order.confirmation_record_id == confirmation.id)) is None
+
+
+@pytest.mark.parametrize("failure", ["closed", "diet", "allergen", "budget"])
+def test_place_order_rechecks_current_restaurant_user_and_budget(order_api, failure):
+    client, sessions, _ = order_api
+    dish_id = "D002" if failure == "diet" else "D001"
+    _add_item(client, dish_id, 1)
+    confirmation_id = _preview_confirmation(client)
+    with sessions() as db:
+        if failure == "closed":
+            db.get(Restaurant, "R001").is_open = False
+        elif failure == "diet":
+            db.get(User, 1).diet = "veg"
+        elif failure == "allergen":
+            db.get(User, 1).allergens = ["dairy"]
+        elif failure == "budget":
+            db.get(User, 1).budget = Decimal("50")
+        db.commit()
+    response = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert response.status_code == 409
+    expected = {
+        "closed": "closed", "diet": "preference", "allergen": "allergen", "budget": "budget"
+    }[failure]
+    assert expected in response.json()["detail"].lower()
+    with sessions() as db:
+        confirmation = db.scalar(
+            select(OrderConfirmation).where(OrderConfirmation.confirmation_id == confirmation_id)
+        )
+        assert confirmation.used is False
+        assert db.scalar(select(Cart).where(Cart.user_id == 1)) is not None
+        assert db.scalar(select(Order).where(Order.confirmation_record_id == confirmation.id)) is None
+
+
+def test_failed_placement_leaves_confirmation_usable(order_api):
+    client, sessions, _ = order_api
+    _add_item(client)
+    confirmation_id = _preview_confirmation(client)
+    with sessions() as db:
+        db.get(Restaurant, "R001").is_open = False
+        db.commit()
+    assert client.post("/api/orders", json={"confirmation_id": confirmation_id}).status_code == 409
+    with sessions() as db:
+        db.get(Restaurant, "R001").is_open = True
+        db.commit()
+        confirmation = validate_confirmation(db, db.get(User, 1), confirmation_id)
+        assert confirmation.used is False
+    assert client.post("/api/orders", json={"confirmation_id": confirmation_id}).status_code == 201
+
+
+def test_track_own_order_returns_persisted_order_snapshot(order_api):
+    client, _, _ = order_api
+    order_id = _place_test_order(client)
+    response = client.get(f"/api/orders/{order_id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["order_id"] == order_id
+    assert body["restaurant"] == {"id": "R001", "name": "Preview Place"}
+    assert body["items"][0]["dish_id"] == "D001"
+    assert body["items"][0]["name"] == "Rice"
+    assert body["items"][0]["quantity"] == 2
+    assert Decimal(body["subtotal"]) == Decimal("200")
+    assert body["status"] == "placed"
+    assert body["created_at"]
+    assert body["cancelled_at"] is None
+
+
+def test_track_order_requires_authentication(order_api):
+    client, _, _ = order_api
+    order_id = _place_test_order(client)
+    app.dependency_overrides.pop(get_current_user)
+    assert client.get(f"/api/orders/{order_id}").status_code == 401
+
+
+def test_track_unknown_order_returns_404(order_api):
+    client, _, _ = order_api
+    assert client.get("/api/orders/987654").status_code == 404
+
+
+def test_another_user_cannot_track_or_cancel_order(order_api):
+    client, _, set_user = order_api
+    order_id = _place_test_order(client)
+    set_user(2)
+    assert client.get(f"/api/orders/{order_id}").status_code == 404
+    assert client.post(f"/api/orders/{order_id}/cancel").status_code == 404
+
+
+def test_cancel_own_order_sets_status_and_timestamp_without_restoring_cart(order_api):
+    client, sessions, _ = order_api
+    order_id = _place_test_order(client)
+    response = client.post(f"/api/orders/{order_id}/cancel")
+    assert response.status_code == 200
+    assert response.json()["status"] == "cancelled"
+    assert response.json()["cancelled_at"] is not None
+    with sessions() as db:
+        order = db.get(Order, order_id)
+        assert order.status == "cancelled"
+        assert order.cancelled_at is not None
+        assert db.scalar(select(Cart).where(Cart.user_id == 1)) is None
+
+
+@pytest.mark.parametrize("status", ["preparing", "out_for_delivery", "delivered"])
+def test_cannot_cancel_order_after_preparation_starts(order_api, status):
+    client, sessions, _ = order_api
+    order_id = _place_test_order(client)
+    with sessions() as db:
+        db.get(Order, order_id).status = status
+        db.commit()
+    response = client.post(f"/api/orders/{order_id}/cancel")
+    assert response.status_code == 409
+    assert response.json()["detail"]
+    with sessions() as db:
+        assert db.get(Order, order_id).status == status
+        assert db.get(Order, order_id).cancelled_at is None
+
+
+def test_accepted_order_can_be_cancelled_and_repeated_cancel_is_rejected(order_api):
+    client, sessions, _ = order_api
+    order_id = _place_test_order(client)
+    with sessions() as db:
+        db.get(Order, order_id).status = "accepted"
+        db.commit()
+    cancelled = client.post(f"/api/orders/{order_id}/cancel")
+    assert cancelled.status_code == 200
+    timestamp = cancelled.json()["cancelled_at"]
+    repeated = client.post(f"/api/orders/{order_id}/cancel")
+    assert repeated.status_code == 409
+    assert "already been cancelled" in repeated.json()["detail"].lower()
+    with sessions() as db:
+        order = db.get(Order, order_id)
+        assert order.status == "cancelled"
+        assert order.cancelled_at.isoformat() == datetime.fromisoformat(timestamp).isoformat()
+
+
+def test_cancel_order_requires_authentication(order_api):
+    client, _, _ = order_api
+    order_id = _place_test_order(client)
+    app.dependency_overrides.pop(get_current_user)
+    assert client.post(f"/api/orders/{order_id}/cancel").status_code == 401

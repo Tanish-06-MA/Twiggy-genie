@@ -46,7 +46,7 @@ def _get_or_create_cart(db: Session, user: User, restaurant: Restaurant) -> Cart
     return cart
 
 
-def _authoritative_user(db: Session, user: User) -> User:
+def authoritative_user_for_update(db: Session, user: User) -> User:
     authoritative = db.scalar(select(User).where(User.id == user.id).with_for_update())
     if authoritative is None or not authoritative.is_active:
         raise CartError(401, "Could not validate credentials.")
@@ -68,7 +68,7 @@ def _ensure_budget(user: User, subtotal: Decimal) -> None:
 
 def validated_cart_snapshot(db: Session, user: User) -> tuple[User, Cart, Decimal, list[dict]]:
     """Reload and validate all authoritative data used by an order preview."""
-    user = _authoritative_user(db, user)
+    user = authoritative_user_for_update(db, user)
     cart = db.scalar(_owned_cart_statement(user.id).with_for_update())
     if cart is None or not cart.items:
         raise CartError(422, "Your cart is empty.")
@@ -128,7 +128,7 @@ def _dish_and_restaurant(db: Session, user: User, dish_id: str) -> tuple[Dish, R
 def add_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
     if quantity <= 0 or quantity > MAX_ITEM_QUANTITY:
         raise CartError(422, f"Quantity must be between 1 and {MAX_ITEM_QUANTITY}.")
-    user = _authoritative_user(db, user)
+    user = authoritative_user_for_update(db, user)
     dish, restaurant = _dish_and_restaurant(db, user, dish_id)
     try:
         cart = _get_or_create_cart(db, user, restaurant)
@@ -159,7 +159,7 @@ def add_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
 def update_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
     if quantity <= 0 or quantity > MAX_ITEM_QUANTITY:
         raise CartError(422, f"Quantity must be between 1 and {MAX_ITEM_QUANTITY}.")
-    user = _authoritative_user(db, user)
+    user = authoritative_user_for_update(db, user)
     cart = db.scalar(_owned_cart_statement(user.id).with_for_update())
     item = next((item for item in cart.items if item.dish_id == dish_id), None) if cart else None
     if item is None:
@@ -179,7 +179,7 @@ def update_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
 
 
 def remove_item(db: Session, user: User, dish_id: str) -> Cart:
-    user = _authoritative_user(db, user)
+    user = authoritative_user_for_update(db, user)
     cart = db.scalar(_owned_cart_statement(user.id).with_for_update())
     item = next((item for item in cart.items if item.dish_id == dish_id), None) if cart else None
     if item is None:
@@ -191,7 +191,7 @@ def remove_item(db: Session, user: User, dish_id: str) -> Cart:
 
 
 def clear_cart(db: Session, user: User) -> None:
-    user = _authoritative_user(db, user)
+    user = authoritative_user_for_update(db, user)
     cart = db.scalar(select(Cart).where(Cart.user_id == user.id).with_for_update())
     if cart is not None:
         _invalidate_cart_confirmations(db, cart.id)

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 import hmac
 import json
@@ -8,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.models.order_confirmation import OrderConfirmation
+from backend.app.models.cart import Cart
 from backend.app.models.user import User
 from backend.app.services.cart_service import CartError, validated_cart_snapshot
 
@@ -65,7 +67,19 @@ def validate_confirmation(
     current_user: User,
     confirmation_id: str,
 ) -> OrderConfirmation:
-    """Validation primitive for the future placement step; does not place an order."""
+    """Validate a confirmation for later use without consuming it."""
+    confirmation, _, _, _, _ = validated_confirmation_snapshot(
+        db, current_user, confirmation_id
+    )
+    return confirmation
+
+
+def validated_confirmation_snapshot(
+    db: Session,
+    current_user: User,
+    confirmation_id: str,
+) -> tuple[OrderConfirmation, User, Cart, Decimal, list[dict]]:
+    """Lock and validate a confirmation and return its authoritative current cart snapshot."""
     confirmation = db.scalar(
         select(OrderConfirmation).where(
             OrderConfirmation.confirmation_id == confirmation_id
@@ -91,4 +105,4 @@ def validate_confirmation(
         raise ConfirmationError("Cart changed after this preview was created.")
     if confirmation.subtotal != subtotal:
         raise ConfirmationError("Cart subtotal changed after this preview was created.")
-    return confirmation
+    return confirmation, user, cart, subtotal, lines

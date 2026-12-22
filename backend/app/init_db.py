@@ -1,6 +1,8 @@
 
 from backend.app.database import Base, engine
-from backend.app.models import Restaurant, Dish, User, Cart, CartItem, OrderConfirmation
+from backend.app.models import (
+    Restaurant, Dish, User, Cart, CartItem, OrderConfirmation, Order, OrderItem,
+)
 
 
 def create_tables():
