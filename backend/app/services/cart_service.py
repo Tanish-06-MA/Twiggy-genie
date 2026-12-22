@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.models.cart import Cart, CartItem
+from backend.app.models.order_confirmation import OrderConfirmation
 from backend.app.models.dish import Dish
 from backend.app.models.restaurant import Restaurant
 from backend.app.models.user import User
@@ -65,6 +66,49 @@ def _ensure_budget(user: User, subtotal: Decimal) -> None:
         raise CartError(422, f"Cart subtotal ({subtotal:.2f}) exceeds your budget ({user.budget:.2f}).")
 
 
+def validated_cart_snapshot(db: Session, user: User) -> tuple[User, Cart, Decimal, list[dict]]:
+    """Reload and validate all authoritative data used by an order preview."""
+    user = _authoritative_user(db, user)
+    cart = db.scalar(_owned_cart_statement(user.id).with_for_update())
+    if cart is None or not cart.items:
+        raise CartError(422, "Your cart is empty.")
+    restaurant = db.scalar(select(Restaurant).where(Restaurant.id == cart.restaurant_id))
+    if restaurant is None:
+        raise CartError(404, "Cart restaurant not found.")
+    if not is_restaurant_open(restaurant.open_hours, restaurant.is_open):
+        raise CartError(422, "Cannot preview an order from a closed restaurant.")
+    lines: list[dict] = []
+    subtotal = Decimal("0")
+    for item in cart.items:
+        dish = db.scalar(select(Dish).where(Dish.id == item.dish_id))
+        if dish is None or dish.restaurant_id != restaurant.id:
+            raise CartError(409, "A cart item no longer belongs to the cart restaurant.")
+        try:
+            validate_dish_for_user(user, dish)
+        except GuardrailViolation as exc:
+            raise CartError(422, exc.message) from None
+        unit_price = Decimal(dish.price)
+        line_total = unit_price * item.quantity
+        subtotal += line_total
+        lines.append({
+            "dish_id": dish.id,
+            "name": dish.name,
+            "quantity": item.quantity,
+            "unit_price": unit_price,
+            "line_total": line_total,
+        })
+    _ensure_budget(user, subtotal)
+    return user, cart, subtotal, lines
+
+
+def _invalidate_cart_confirmations(db: Session, cart_id: int) -> None:
+    db.query(OrderConfirmation).filter(
+        OrderConfirmation.cart_id == cart_id,
+        OrderConfirmation.invalidated.is_(False),
+        OrderConfirmation.used.is_(False),
+    ).update({OrderConfirmation.invalidated: True}, synchronize_session=False)
+
+
 def _dish_and_restaurant(db: Session, user: User, dish_id: str) -> tuple[Dish, Restaurant]:
     dish = db.scalar(select(Dish).where(Dish.id == dish_id))
     if dish is None:
@@ -101,6 +145,7 @@ def add_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
         else:
             cart.restaurant_id = restaurant.id
             cart.items.append(CartItem(dish_id=dish.id, quantity=quantity))
+        _invalidate_cart_confirmations(db, cart.id)
         db.commit()
     except CartError:
         db.rollback()
@@ -125,6 +170,7 @@ def update_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
     try:
         _ensure_budget(user, _subtotal(cart, (dish_id, quantity)))
         item.quantity = quantity
+        _invalidate_cart_confirmations(db, cart.id)
         db.commit()
     except CartError:
         db.rollback()
@@ -139,6 +185,7 @@ def remove_item(db: Session, user: User, dish_id: str) -> Cart:
     if item is None:
         raise CartError(404, "Cart item not found.")
     cart.items.remove(item)
+    _invalidate_cart_confirmations(db, cart.id)
     db.commit()
     return db.scalar(_owned_cart_statement(user.id))
 
@@ -147,6 +194,7 @@ def clear_cart(db: Session, user: User) -> None:
     user = _authoritative_user(db, user)
     cart = db.scalar(select(Cart).where(Cart.user_id == user.id).with_for_update())
     if cart is not None:
+        _invalidate_cart_confirmations(db, cart.id)
         db.delete(cart)
         db.commit()
 
