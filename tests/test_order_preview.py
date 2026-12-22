@@ -12,6 +12,7 @@ from backend.app.database import Base, get_db
 from backend.app.main import app
 from backend.app.models import Cart, CartItem, Dish, Order, OrderConfirmation, OrderItem, Restaurant, User
 from backend.app.services.order_preview import ConfirmationError, validate_confirmation
+from backend.app.services.order_tracking import advance_order_status, transition_order_status
 
 
 @pytest.fixture
@@ -441,3 +442,56 @@ def test_cancel_order_requires_authentication(order_api):
     order_id = _place_test_order(client)
     app.dependency_overrides.pop(get_current_user)
     assert client.post(f"/api/orders/{order_id}/cancel").status_code == 401
+
+
+def test_order_simulator_progresses_through_all_lifecycle_states(order_api):
+    client, sessions, _ = order_api
+    order_id = _place_test_order(client)
+    with sessions() as db:
+        order = db.get(Order, order_id)
+        start = order.created_at
+        expected_statuses = ["accepted", "preparing", "out_for_delivery", "delivered"]
+        for step, expected in enumerate(expected_statuses, start=1):
+            changed = advance_order_status(
+                order, now=start + timedelta(seconds=step * 10), step_seconds=10
+            )
+            assert changed is True
+            assert order.status == expected
+        assert advance_order_status(
+            order, now=start + timedelta(seconds=100), step_seconds=10
+        ) is False
+
+
+def test_simulator_rejects_invalid_transition():
+    order = Order(status="placed")
+    with pytest.raises(ValueError, match="Invalid order status transition"):
+        transition_order_status(order, "preparing")
+    assert order.status == "placed"
+
+
+@pytest.mark.parametrize("terminal_status", ["cancelled", "delivered"])
+def test_simulator_does_not_advance_terminal_orders(order_api, terminal_status):
+    client, sessions, _ = order_api
+    order_id = _place_test_order(client)
+    with sessions() as db:
+        order = db.get(Order, order_id)
+        order.status = terminal_status
+        changed = advance_order_status(
+            order, now=order.created_at + timedelta(days=1), step_seconds=1
+        )
+        assert changed is False
+        assert order.status == terminal_status
+
+
+def test_tracking_advances_and_persists_due_status(order_api):
+    client, sessions, _ = order_api
+    order_id = _place_test_order(client)
+    with sessions() as db:
+        order = db.get(Order, order_id)
+        order.created_at = datetime.utcnow() - timedelta(seconds=61)
+        db.commit()
+    response = client.get(f"/api/orders/{order_id}")
+    assert response.status_code == 200
+    assert response.json()["status"] == "accepted"
+    with sessions() as db:
+        assert db.get(Order, order_id).status == "accepted"
