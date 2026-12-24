@@ -4,7 +4,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.tools import StructuredTool, ToolException
 from mcp import Client
@@ -63,6 +63,9 @@ def _preview_receipt(payload: Any) -> PreviewReceipt:
 
 
 def _field_type(schema: dict[str, Any]) -> Any:
+    enum_values = schema.get("enum")
+    if isinstance(enum_values, list) and enum_values:
+        return Literal.__getitem__(tuple(enum_values))
     json_type = schema.get("type")
     if "anyOf" in schema:
         variants = [variant for variant in schema["anyOf"] if variant.get("type") != "null"]
@@ -121,6 +124,7 @@ async def get_agent_tools(
     *,
     on_preview: Callable[[PreviewReceipt], None] | None = None,
     on_cart_mutation: Callable[[], None] | None = None,
+    on_restaurant_search_diagnostics: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[StructuredTool]:
     """Load allowlisted tools from the authenticated MCP endpoint."""
     endpoint = os.getenv("TWIGGY_MCP_URL", "http://127.0.0.1:8000/mcp")
@@ -144,6 +148,16 @@ async def get_agent_tools(
                 raise ToolException(detail or f"MCP tool {_tool_name} failed.")
             if result.structured_content is not None:
                 structured_content = result.structured_content
+                if _tool_name == "search_restaurants" and isinstance(structured_content, dict):
+                    diagnostics = structured_content.get("diagnostics")
+                    if isinstance(diagnostics, dict) and on_restaurant_search_diagnostics is not None:
+                        on_restaurant_search_diagnostics(diagnostics)
+                    # Keep instrumentation metadata out of the model-facing tool result.
+                    structured_content = {
+                        key: value
+                        for key, value in structured_content.items()
+                        if key != "diagnostics"
+                    }
                 if _tool_name == "preview_order":
                     receipt = _preview_receipt(structured_content)
                     if on_preview is not None:

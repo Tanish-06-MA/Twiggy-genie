@@ -19,7 +19,12 @@ from backend.app.agent.confirmation import (
     pending_from_receipt,
     preview_fingerprint,
 )
-from backend.app.agent.graph import AgentConfigurationError, AgentRun, run_agent_turn
+from backend.app.agent.graph import (
+    AgentConfigurationError,
+    AgentRun,
+    RestaurantSearchRequiredError,
+    run_agent_turn,
+)
 from backend.app.agent.mcp_client import MCPToolCallError, place_order_with_confirmation
 from backend.app.agent.state import conversation_store
 from backend.app.agent.trace import AgentTrace, build_agent_trace
@@ -235,6 +240,11 @@ async def chat(
                 "Please wait a little and try again."
             ),
             headers=headers,
+        ) from None
+    except RestaurantSearchRequiredError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Restaurant search could not be completed. Please try again.",
         ) from None
     except Exception as exc:
         logger.error(

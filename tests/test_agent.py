@@ -9,8 +9,9 @@ import pytest
 import httpx
 from groq import RateLimitError
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -452,6 +453,26 @@ def test_unexpected_agent_failure_is_generic_and_safely_logged(agent_api, monkey
     assert "private infrastructure detail" not in caplog.text
 
 
+def test_missing_required_restaurant_search_returns_safe_error(agent_api, monkeypatch):
+    client, token, _, _ = agent_api
+
+    async def missing_search(*_args):
+        raise agent_graph.RestaurantSearchRequiredError("internal diagnostic")
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", missing_search)
+    response = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {token}"},
+        json={"message": "Find closed vegetarian restaurants in Bengaluru"},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Restaurant search could not be completed. Please try again."
+    )
+    assert "internal diagnostic" not in response.text
+
+
 @pytest.mark.parametrize("retry_after", ["23", None])
 def test_groq_rate_limit_returns_safe_429_and_only_forwards_retry_after(
     agent_api, monkeypatch, retry_after
@@ -615,6 +636,339 @@ def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
     ]
 
 
+def test_mcp_string_enums_survive_generic_langchain_schema_conversion():
+    server_tool = SimpleNamespace(
+        name="search_restaurants",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "availability": {"type": "string", "enum": ["any", "open", "closed"], "default": "any"},
+                "order_status": {"type": "string", "enum": ["new", "accepted"], "default": "new"},
+            },
+        },
+    )
+
+    input_model = mcp_client._input_model(server_tool)
+    assert input_model.model_json_schema()["properties"]["availability"]["enum"] == ["any", "open", "closed"]
+    assert input_model.model_json_schema()["properties"]["order_status"]["enum"] == ["new", "accepted"]
+    assert input_model.model_validate({"availability": "closed"}).availability == "closed"
+    with pytest.raises(ValidationError):
+        input_model.model_validate({"availability": "later"})
+
+
+def test_mcp_bridge_keeps_diagnostics_out_of_model_tool_result(monkeypatch):
+    captured = {"diagnostics": [], "arguments": []}
+    diagnostic = {
+        "city": "Bengaluru",
+        "availability": "closed",
+        "cuisine": None,
+        "min_rating": None,
+        "max_price": None,
+        "open_now": False,
+        "page": 1,
+        "page_size": 20,
+        "user_diet": "veg",
+        "user_allergen_count": 2,
+        "filter_counts": {
+            "restaurants_before_filtering": 20,
+            "after_city_filtering": 20,
+            "after_dietary_allergen_eligibility": 17,
+            "after_cuisine_rating_price_filters": 17,
+            "after_availability_filtering": 17,
+        },
+    }
+
+    class FakeClient:
+        def __init__(self, endpoint, *, auth):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[SimpleNamespace(
+                name="search_restaurants",
+                description="Search restaurants.",
+                input_schema={"type": "object", "properties": {"city": {"type": "string"}}},
+            )])
+
+        async def call_tool(self, name, arguments):
+            captured["arguments"].append(arguments)
+            return SimpleNamespace(
+                is_error=False,
+                structured_content={
+                    "results": [{"id": "R1", "name": "Cafe", "is_open": False}],
+                    "page": 1,
+                    "page_size": 20,
+                    "total": 1,
+                    "diagnostics": diagnostic,
+                },
+                content=[],
+            )
+
+    monkeypatch.setattr(mcp_client, "Client", FakeClient)
+
+    async def call_search():
+        tools = await mcp_client.get_agent_tools(
+            "test-token",
+            on_restaurant_search_diagnostics=captured["diagnostics"].append,
+        )
+        return await tools[0].ainvoke({"city": "Bengaluru"})
+
+    model_result = asyncio.run(call_search())
+
+    assert "diagnostics" not in model_result
+    assert captured["diagnostics"] == [diagnostic]
+    assert captured["arguments"] == [{"city": "Bengaluru"}]
+
+
+@pytest.mark.parametrize(
+    ("availability", "message"),
+    [
+        ("closed", "Search for closed vegetarian restaurants in Bengaluru"),
+        ("open", "Search for open restaurants in Bengaluru"),
+        ("any", "Search for vegetarian restaurants in Bengaluru"),
+    ],
+)
+def test_agent_forces_explicit_search_and_grounds_response(monkeypatch, availability, message):
+    captured = {"mcp_calls": [], "model_calls": 0}
+
+    class FakeClient:
+        def __init__(self, endpoint, *, auth):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[SimpleNamespace(
+                name="search_restaurants",
+                description="Use availability any, open, or closed.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string", "default": None},
+                        "availability": {"type": "string", "enum": ["any", "open", "closed"], "default": "any"},
+                        "page": {"type": "integer", "default": 1},
+                        "page_size": {"type": "integer", "default": 20},
+                    },
+                },
+            )])
+
+        async def call_tool(self, name, arguments):
+            captured["mcp_calls"].append((name, arguments))
+            return SimpleNamespace(
+                is_error=False,
+                structured_content={
+                    "results": [
+                        {
+                            "id": "R1",
+                            "name": "Garden Table",
+                            "city": "Bengaluru",
+                            "is_open": availability == "open",
+                        }
+                    ],
+                    "page": 1,
+                    "page_size": 20,
+                    "total": 1,
+                },
+                content=[],
+            )
+
+    class ContradictingModel:
+        def __init__(self):
+            self.bind_choices = []
+            self.search_tool = None
+
+        def bind_tools(self, tools, *, tool_choice=None):
+            self.bind_choices.append(tool_choice)
+            self.search_tool = next(tool for tool in tools if tool.name == "search_restaurants")
+            return BoundModel(self, tool_choice)
+
+    class BoundModel:
+        def __init__(self, parent, tool_choice):
+            self.parent = parent
+            self.tool_choice = tool_choice
+
+        async def ainvoke(self, messages):
+            captured["model_calls"] += 1
+            if self.tool_choice == "search_restaurants":
+                assert self.parent.search_tool.args_schema.model_json_schema()["properties"]["availability"]["enum"] == [
+                    "any", "open", "closed"
+                ]
+                return AIMessage(content="", tool_calls=[{
+                    "name": "search_restaurants",
+                    "args": {"city": "Bengaluru", "availability": availability},
+                    "id": "search-1",
+                }])
+            return AIMessage(content="There are currently no restaurants listed in Bengaluru.")
+
+    monkeypatch.setattr(mcp_client, "Client", FakeClient)
+    model = ContradictingModel()
+    monkeypatch.setattr(agent_graph, "_configured_model", lambda: model)
+    run = asyncio.run(agent_graph.run_agent_turn([HumanMessage(content=message)], "test-token"))
+
+    assert model.bind_choices == [None, "search_restaurants"]
+    assert captured["mcp_calls"][0][0] == "search_restaurants"
+    assert captured["mcp_calls"][0][1]["availability"] == availability
+    assert captured["mcp_calls"][0][1]["city"] == "Bengaluru"
+    status_text = "open" if availability == "open" else "closed"
+    assert run.messages[-1].content == f"Restaurants returned by the search:\n- Garden Table — {status_text}"
+    assert run.trace.restaurant_searches[0].returned_total == 1
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Search for restaurants", True),
+        ("Find closed vegetarian restaurants", True),
+        ("Show restaurants in Bengaluru", True),
+        ("Search for open restaurants in Bengaluru", True),
+        ("Hello there", False),
+        ("Make it 2", False),
+        ("Add one more", False),
+        ("Actually only 1", False),
+        ("Replace Idli with Dosa", False),
+        ("View my cart", False),
+        ("YES", False),
+        ("NO", False),
+        ("Track order 123", False),
+        ("Cancel my order", False),
+        ("Do not search for restaurants", False),
+    ],
+)
+def test_explicit_restaurant_search_detector(message, expected):
+    assert agent_graph.requires_restaurant_search([HumanMessage(content=message)]) is expected
+
+
+def test_old_search_turn_does_not_force_unrelated_latest_turn():
+    messages = [
+        HumanMessage(content="Find closed vegetarian restaurants in Bengaluru"),
+        AIMessage(content="I found results."),
+        HumanMessage(content="Make the cart quantity 2"),
+    ]
+
+    assert agent_graph.requires_restaurant_search(messages) is False
+
+
+def test_run_agent_turn_keeps_normal_binding_for_non_search_latest_turn(monkeypatch):
+    captured = {}
+
+    async def fake_tools(*_args, **_kwargs):
+        return []
+
+    class FinishedGraph:
+        async def ainvoke(self, state):
+            return {"messages": [*state["messages"], AIMessage(content="Updated the cart quantity.")]}
+
+    def fake_build_graph(tools, *, require_restaurant_search=False):
+        captured["required"] = require_restaurant_search
+        return FinishedGraph()
+
+    monkeypatch.setattr(agent_graph, "get_agent_tools", fake_tools)
+    monkeypatch.setattr(agent_graph, "build_agent_graph", fake_build_graph)
+    messages = [
+        HumanMessage(content="Find closed vegetarian restaurants in Bengaluru"),
+        AIMessage(content="I found restaurants."),
+        HumanMessage(content="Make it 2"),
+    ]
+
+    asyncio.run(agent_graph.run_agent_turn(messages, "test-token"))
+
+    assert captured["required"] is False
+
+
+def test_required_search_graph_rejects_missing_tool_call():
+    class NoToolModel:
+        def bind_tools(self, tools, *, tool_choice=None):
+            return self
+
+        async def ainvoke(self, messages):
+            return AIMessage(content="There are no restaurants.")
+
+    async def search_restaurants(city: str | None = None, availability: str = "any"):
+        return {"results": [], "total": 0}
+
+    search_tool = StructuredTool.from_function(
+        name="search_restaurants",
+        description="Search restaurants.",
+        coroutine=search_restaurants,
+    )
+    graph = agent_graph.build_agent_graph(
+        [search_tool], model=NoToolModel(), require_restaurant_search=True
+    )
+
+    with pytest.raises(agent_graph.RestaurantSearchRequiredError, match="did not run"):
+        asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="Find restaurants")]}))
+
+
+def test_trace_reports_restaurant_search_arguments_and_status_counts():
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "name": "search_restaurants",
+            "args": {"availability": "closed", "city": "Bengaluru", "page": 2, "page_size": 5},
+            "id": "search-1",
+        }]),
+        ToolMessage(
+            content=(
+                '{"results":[{"name":"Closed Cafe","is_open":false},'
+                '{"name":"Open Cafe","is_open":true}],"page":2,"page_size":5,"total":7}'
+            ),
+            name="search_restaurants",
+            tool_call_id="search-1",
+        ),
+    ]
+
+    diagnostic_payload = {
+        "availability": "closed",
+        "city": "Bengaluru",
+        "cuisine": None,
+        "min_rating": None,
+        "max_price": None,
+        "open_now": False,
+        "page": 2,
+        "page_size": 5,
+        "user_diet": "veg",
+        "user_allergen_count": 2,
+        "filter_counts": {
+            "restaurants_before_filtering": 20,
+            "after_city_filtering": 20,
+            "after_dietary_allergen_eligibility": 17,
+            "after_cuisine_rating_price_filters": 8,
+            "after_availability_filtering": 7,
+        },
+    }
+    diagnostic = build_agent_trace(
+        messages, 10, restaurant_search_diagnostics=[diagnostic_payload]
+    ).restaurant_searches[0]
+    assert diagnostic.model_dump() == {
+        "availability": "closed",
+        "city": "Bengaluru",
+        "cuisine": None,
+        "min_rating": None,
+        "max_price": None,
+        "open_now": False,
+        "page": 2,
+        "page_size": 5,
+        "user_diet": "veg",
+        "user_allergen_count": 2,
+        "filter_counts": diagnostic_payload["filter_counts"],
+        "returned_total": 7,
+        "open_result_count": 1,
+        "closed_result_count": 1,
+    }
+    serialized = diagnostic.model_dump_json().casefold()
+    assert "peanuts" not in serialized
+    assert "email" not in serialized
+    assert "user_id" not in serialized
+
+
 def test_groq_model_uses_environment_configuration_and_supports_tool_binding(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "groq-test-key-not-a-real-secret")
     monkeypatch.setenv("TWIGGY_AGENT_MODEL", "configured-tool-model")
@@ -627,6 +981,7 @@ def test_groq_model_uses_environment_configuration_and_supports_tool_binding(mon
         func=lambda value: value,
     )
     assert model.bind_tools([tool]) is not None
+    assert model.bind_tools([tool], tool_choice="smoke_tool") is not None
 
 
 def test_groq_model_reports_missing_environment_configuration(monkeypatch):

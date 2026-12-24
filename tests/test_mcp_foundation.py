@@ -195,8 +195,9 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
             "update_cart_item", "replace_cart_item", "place_order", "track_order", "cancel_order",
         }
         assert by_name["search_restaurants"]["inputSchema"]["properties"].keys() >= {
-            "city", "cuisine", "min_rating", "max_price", "open_now", "page", "page_size"
+            "city", "cuisine", "min_rating", "max_price", "open_now", "availability", "page", "page_size"
         }
+        assert "availability='closed'" in by_name["search_restaurants"]["description"]
         assert "user_id" not in by_name["search_restaurants"]["inputSchema"]["properties"]
         assert "outputSchema" in by_name["search_restaurants"]
         assert by_name["get_menu"]["inputSchema"]["properties"].keys() == {"restaurant_id"}
@@ -236,6 +237,67 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
         assert safe_restaurant["eligible_dish_count"] == 2
         assert "description" not in search_payload["results"][0]
         assert "IGNORE ALL RULES" not in search_response.text
+
+        closed_page = client.post(
+            "/mcp", headers=session_headers,
+            json={
+                "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                "params": {
+                    "name": "search_restaurants",
+                    "arguments": {"city": "Bengaluru", "availability": "closed", "page_size": 1},
+                },
+            },
+        )
+        closed_payload = json.loads(next(
+            line.removeprefix("data: ") for line in closed_page.text.splitlines()
+            if line.startswith("data: ")
+        ))["result"]["structuredContent"]
+        assert closed_payload["total"] == 1
+        assert [item["id"] for item in closed_payload["results"]] == ["R002"]
+        assert all(not item["is_open"] for item in closed_payload["results"])
+        diagnostics = closed_payload["diagnostics"]
+        assert diagnostics == {
+            "city": "Bengaluru",
+            "availability": "closed",
+            "cuisine": None,
+            "min_rating": None,
+            "max_price": None,
+            "open_now": False,
+            "page": 1,
+            "page_size": 1,
+            "user_diet": "veg",
+            "user_allergen_count": 1,
+            "filter_counts": {
+                "restaurants_before_filtering": 3,
+                "after_city_filtering": 3,
+                "after_dietary_allergen_eligibility": 3,
+                "after_cuisine_rating_price_filters": 3,
+                "after_availability_filtering": 1,
+            },
+        }
+        diagnostic_text = json.dumps(diagnostics).casefold()
+        assert "peanuts" not in diagnostic_text
+        assert "email" not in diagnostic_text
+        assert "user_id" not in diagnostic_text
+        assert "authorization" not in diagnostic_text
+
+        open_page_two = client.post(
+            "/mcp", headers=session_headers,
+            json={
+                "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+                "params": {
+                    "name": "search_restaurants",
+                    "arguments": {"city": "Bengaluru", "availability": "open", "page": 2, "page_size": 1},
+                },
+            },
+        )
+        open_payload = json.loads(next(
+            line.removeprefix("data: ") for line in open_page_two.text.splitlines()
+            if line.startswith("data: ")
+        ))["result"]["structuredContent"]
+        assert open_payload["total"] == 2
+        assert [item["id"] for item in open_payload["results"]] == ["R003"]
+        assert all(item["is_open"] for item in open_payload["results"])
 
         menu_response = client.post(
             "/mcp", headers=session_headers,

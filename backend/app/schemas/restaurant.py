@@ -1,4 +1,5 @@
 from pydantic import BaseModel
+from typing import Literal
 
 
 class DishMenuItem(BaseModel):
@@ -29,6 +30,32 @@ class RestaurantSearchResponse(BaseModel):
     page: int
     page_size: int
     total: int
+
+
+class RestaurantSearchFilterCountsResponse(BaseModel):
+    restaurants_before_filtering: int
+    after_city_filtering: int
+    after_dietary_allergen_eligibility: int
+    after_cuisine_rating_price_filters: int
+    after_availability_filtering: int
+
+
+class RestaurantSearchDiagnosticsResponse(BaseModel):
+    city: str | None
+    availability: Literal["any", "open", "closed"]
+    cuisine: str | None
+    min_rating: float | None
+    max_price: int | None
+    open_now: bool
+    page: int
+    page_size: int
+    user_diet: str
+    user_allergen_count: int
+    filter_counts: RestaurantSearchFilterCountsResponse
+
+
+class MCPRestaurantSearchResponse(RestaurantSearchResponse):
+    diagnostics: RestaurantSearchDiagnosticsResponse
 
 
 class RestaurantMenuResponse(BaseModel):

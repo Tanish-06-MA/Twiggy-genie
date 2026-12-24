@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
@@ -29,6 +29,7 @@ def get_restaurants(
     min_rating: Annotated[float | None, Query(ge=0, le=5)] = None,
     max_price: Annotated[int | None, Query(gt=0)] = None,
     open_now: bool = False,
+    availability: Literal["any", "open", "closed"] = "any",
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> RestaurantSearchResponse:
@@ -46,6 +47,7 @@ def get_restaurants(
         min_rating=min_rating,
         max_price=max_price,
         open_now=open_now,
+        availability=availability,
     )
     total = len(matches)
     start = (page - 1) * page_size

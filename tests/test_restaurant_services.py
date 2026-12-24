@@ -115,6 +115,48 @@ def test_search_filters_closed_restaurants_when_open_now_requested():
     assert [match.restaurant.id for match in matches] == ["R001"]
 
 
+@pytest.mark.parametrize(
+    ("availability", "expected"),
+    [("any", ["R001", "R002"]), ("open", ["R001"]), ("closed", ["R002"])],
+)
+def test_search_filters_explicit_availability(availability, expected):
+    restaurants = [
+        make_restaurant("R001", is_open=True, dishes=[make_dish("D1")]),
+        make_restaurant("R002", is_open=False, dishes=[make_dish("D2")]),
+    ]
+
+    matches = search_restaurants(
+        restaurants,
+        make_user(),
+        availability=availability,
+        now=datetime(2026, 1, 1, 12, 0),
+    )
+
+    assert [match.restaurant.id for match in matches] == expected
+
+
+@pytest.mark.parametrize("availability", ["any", "open", "closed"])
+def test_availability_keeps_city_and_dietary_allergen_filters(availability):
+    restaurants = [
+        make_restaurant("R001", dishes=[make_dish("D1", veg_type="veg")]),
+        make_restaurant("R002", city="Mumbai", is_open=False, dishes=[make_dish("D2")]),
+        make_restaurant("R003", is_open=False, dishes=[make_dish("D3", allergens="peanuts")]),
+        make_restaurant("R004", is_open=False, dishes=[make_dish("D4", veg_type="nonveg")]),
+        make_restaurant("R005", is_open=False, dishes=[make_dish("D5", veg_type="veg")]),
+    ]
+    expected = {"any": ["R001", "R005"], "open": ["R001"], "closed": ["R005"]}[availability]
+
+    matches = search_restaurants(
+        restaurants,
+        make_user("veg", ["peanuts"]),
+        city="Bengaluru",
+        availability=availability,
+        now=datetime(2026, 1, 1, 12, 0),
+    )
+
+    assert [match.restaurant.id for match in matches] == expected
+
+
 def test_search_omits_restaurants_without_eligible_dishes():
     restaurants = [
         make_restaurant("R001", dishes=[make_dish("D1", veg_type="nonveg")]),
@@ -135,6 +177,40 @@ def test_search_max_price_uses_eligible_dish_price():
     matches = search_restaurants(restaurants, make_user(), max_price=350)
 
     assert [match.restaurant.id for match in matches] == ["R002"]
+
+
+def test_search_diagnostics_count_each_filter_stage_without_changing_results():
+    restaurants = [
+        make_restaurant("R001", is_open=False, dishes=[make_dish("D1", price=100)]),
+        make_restaurant("R002", dishes=[make_dish("D2", veg_type="nonveg")]),
+        make_restaurant("R003", dishes=[make_dish("D3", allergens="peanuts")]),
+        make_restaurant("R004", cuisine="Chinese", dishes=[make_dish("D4")]),
+        make_restaurant("R005", rating=3.0, dishes=[make_dish("D5")]),
+        make_restaurant("R006", dishes=[make_dish("D6", price=250)]),
+        make_restaurant("R007", city="Mumbai", dishes=[make_dish("D7")]),
+    ]
+    diagnostics = []
+
+    matches = search_restaurants(
+        restaurants,
+        make_user("veg", ["peanuts"]),
+        city="Bengaluru",
+        cuisine="South Indian",
+        min_rating=4.0,
+        max_price=200,
+        availability="closed",
+        on_diagnostics=diagnostics.append,
+        now=datetime(2026, 1, 1, 12, 0),
+    )
+
+    assert [match.restaurant.id for match in matches] == ["R001"]
+    assert diagnostics[0].__dict__ == {
+        "restaurants_before_filtering": 7,
+        "after_city_filtering": 6,
+        "after_dietary_allergen_eligibility": 4,
+        "after_cuisine_rating_price_filters": 1,
+        "after_availability_filtering": 1,
+    }
 
 
 def test_menu_endpoint_returns_eligible_structured_dishes_and_404_for_unknown_id():

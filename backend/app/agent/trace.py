@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import json
 import os
 from collections.abc import Sequence
 from typing import Literal
@@ -18,6 +19,31 @@ class LLMCallUsage(BaseModel):
     usage_source: str | None = None
 
 
+class RestaurantSearchFilterCounts(BaseModel):
+    restaurants_before_filtering: int | None = None
+    after_city_filtering: int | None = None
+    after_dietary_allergen_eligibility: int | None = None
+    after_cuisine_rating_price_filters: int | None = None
+    after_availability_filtering: int | None = None
+
+
+class RestaurantSearchDiagnostic(BaseModel):
+    availability: str | None
+    city: str | None
+    cuisine: str | None
+    min_rating: float | None
+    max_price: int | None
+    open_now: bool | None
+    page: int | None
+    page_size: int | None
+    user_diet: str | None
+    user_allergen_count: int | None
+    filter_counts: RestaurantSearchFilterCounts | None
+    returned_total: int | None
+    open_result_count: int | None
+    closed_result_count: int | None
+
+
 class AgentTrace(BaseModel):
     request_latency_ms: float
     tool_call_count: int
@@ -25,6 +51,7 @@ class AgentTrace(BaseModel):
     tool_error_count: int
     llm_call_count: int
     llm_calls: list[LLMCallUsage]
+    restaurant_searches: list[RestaurantSearchDiagnostic]
     input_tokens: int | None
     output_tokens: int | None
     total_tokens: int | None
@@ -94,7 +121,116 @@ def _sum_complete(values: list[int | None]) -> int | None:
     return sum(value for value in values if value is not None)
 
 
-def build_agent_trace(messages: Sequence[AnyMessage], latency_ms: float) -> AgentTrace:
+def _tool_payload(message: ToolMessage) -> dict | None:
+    artifact = getattr(message, "artifact", None)
+    if isinstance(artifact, dict):
+        return artifact
+    content = message.content
+    if isinstance(content, dict):
+        return content
+    if isinstance(content, list):
+        content = "".join(
+            block.get("text", "") for block in content if isinstance(block, dict)
+        )
+    if isinstance(content, str):
+        try:
+            payload = json.loads(content)
+        except (TypeError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+    return None
+
+
+def _restaurant_searches(
+    messages: Sequence[AnyMessage],
+    search_diagnostics: Sequence[dict] = (),
+) -> list[RestaurantSearchDiagnostic]:
+    results_by_call = {
+        message.tool_call_id: message
+        for message in messages
+        if isinstance(message, ToolMessage) and message.name == "search_restaurants"
+    }
+    remaining_diagnostics = list(search_diagnostics)
+    diagnostics: list[RestaurantSearchDiagnostic] = []
+    for message in messages:
+        if not isinstance(message, AIMessage):
+            continue
+        for call in message.tool_calls:
+            if call.get("name") != "search_restaurants":
+                continue
+            arguments = call.get("args") or {}
+            result_message = results_by_call.get(call.get("id"))
+            payload = _tool_payload(result_message) if result_message else None
+            restaurants = payload.get("results") if payload else None
+            restaurants = restaurants if isinstance(restaurants, list) else []
+            total = payload.get("total") if payload else None
+            call_arguments = arguments if isinstance(arguments, dict) else {}
+
+            def matches_diagnostic(item: dict) -> bool:
+                if not all(item.get(key) == value for key, value in call_arguments.items()):
+                    return False
+                counts = item.get("filter_counts")
+                final_count = (
+                    counts.get("after_availability_filtering")
+                    if isinstance(counts, dict)
+                    else None
+                )
+                return (
+                    not isinstance(total, int)
+                    or not isinstance(final_count, int)
+                    or total == final_count
+                )
+
+            diagnostic_index = next(
+                (
+                    index for index, item in enumerate(remaining_diagnostics)
+                    if isinstance(item, dict) and matches_diagnostic(item)
+                ),
+                None,
+            )
+            diagnostic = (
+                remaining_diagnostics.pop(diagnostic_index)
+                if diagnostic_index is not None
+                else {}
+            )
+            filter_counts = diagnostic.get("filter_counts")
+            diagnostics.append(
+                RestaurantSearchDiagnostic(
+                    availability=diagnostic.get("availability", call_arguments.get("availability", "any")),
+                    city=diagnostic.get("city", call_arguments.get("city")),
+                    cuisine=diagnostic.get("cuisine", call_arguments.get("cuisine")),
+                    min_rating=diagnostic.get("min_rating", call_arguments.get("min_rating")),
+                    max_price=diagnostic.get("max_price", call_arguments.get("max_price")),
+                    open_now=diagnostic.get("open_now", call_arguments.get("open_now", False)),
+                    page=diagnostic.get("page", call_arguments.get("page", 1)),
+                    page_size=diagnostic.get("page_size", call_arguments.get("page_size", 20)),
+                    user_diet=diagnostic.get("user_diet"),
+                    user_allergen_count=diagnostic.get("user_allergen_count"),
+                    filter_counts=(
+                        RestaurantSearchFilterCounts.model_validate(filter_counts)
+                        if isinstance(filter_counts, dict)
+                        else None
+                    ),
+                    returned_total=total if isinstance(total, int) and not isinstance(total, bool) else None,
+                    open_result_count=sum(
+                        1 for restaurant in restaurants
+                        if isinstance(restaurant, dict) and restaurant.get("is_open") is True
+                    ) if payload else None,
+                    closed_result_count=sum(
+                        1 for restaurant in restaurants
+                        if isinstance(restaurant, dict) and restaurant.get("is_open") is False
+                    ) if payload else None,
+                )
+            )
+    return diagnostics
+
+
+def build_agent_trace(
+    messages: Sequence[AnyMessage],
+    latency_ms: float,
+    *,
+    restaurant_search_diagnostics: Sequence[dict] = (),
+) -> AgentTrace:
     llm_calls = [_llm_usage(message) for message in messages if isinstance(message, AIMessage)]
     tool_messages = [message for message in messages if isinstance(message, ToolMessage)]
     input_tokens = _sum_complete([usage.input_tokens for usage in llm_calls])
@@ -132,6 +268,7 @@ def build_agent_trace(messages: Sequence[AnyMessage], latency_ms: float) -> Agen
         tool_error_count=sum(message.status == "error" for message in tool_messages),
         llm_call_count=len(llm_calls),
         llm_calls=llm_calls,
+        restaurant_searches=_restaurant_searches(messages, restaurant_search_diagnostics),
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         total_tokens=total_tokens,

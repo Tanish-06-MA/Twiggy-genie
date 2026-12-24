@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field
 from sqlalchemy import select
@@ -10,11 +10,17 @@ from backend.app.models.restaurant import Restaurant
 from backend.app.models.user import User
 from backend.app.schemas.restaurant import (
     DishMenuItem,
+    MCPRestaurantSearchResponse,
     RestaurantMenuResponse,
+    RestaurantSearchDiagnosticsResponse,
+    RestaurantSearchFilterCountsResponse,
     RestaurantSearchItem,
-    RestaurantSearchResponse,
 )
-from backend.app.services.restaurant_catalog import eligible_dishes, search_restaurants
+from backend.app.services.restaurant_catalog import (
+    RestaurantSearchFilterCounts,
+    eligible_dishes,
+    search_restaurants,
+)
 from mcp_server.auth import get_authenticated_user_id
 
 
@@ -33,7 +39,11 @@ def _get_active_user(db) -> User:
 def register_restaurant_tools(server) -> None:
     @server.tool(
         name="search_restaurants",
-        description="Search restaurants using catalog filters and the authenticated user's dietary and allergen restrictions.",
+        description=(
+            "Search restaurants using catalog filters and the authenticated user's dietary and allergen restrictions. "
+            "Use availability='any' when the user does not specify whether restaurants should be open or closed, "
+            "availability='open' for open restaurants only, and availability='closed' for closed restaurants only."
+        ),
         structured_output=True,
     )
     def search_restaurants_tool(
@@ -42,9 +52,10 @@ def register_restaurant_tools(server) -> None:
         min_rating: Annotated[float | None, Field(ge=0, le=5)] = None,
         max_price: Annotated[int | None, Field(gt=0)] = None,
         open_now: bool = False,
+        availability: Literal["any", "open", "closed"] = "any",
         page: Annotated[int, Field(ge=1)] = 1,
         page_size: Annotated[int, Field(ge=1, le=100)] = 20,
-    ) -> RestaurantSearchResponse:
+    ) -> MCPRestaurantSearchResponse:
         db = SessionLocal()
         try:
             user = _get_active_user(db)
@@ -53,6 +64,12 @@ def register_restaurant_tools(server) -> None:
                 .order_by(Restaurant.id)
                 .options(selectinload(Restaurant.dishes))
             ).all()
+            filter_counts: RestaurantSearchFilterCounts | None = None
+
+            def remember_filter_counts(value: RestaurantSearchFilterCounts) -> None:
+                nonlocal filter_counts
+                filter_counts = value
+
             matches = search_restaurants(
                 restaurants,
                 user,
@@ -61,6 +78,8 @@ def register_restaurant_tools(server) -> None:
                 min_rating=min_rating,
                 max_price=max_price,
                 open_now=open_now,
+                availability=availability,
+                on_diagnostics=remember_filter_counts,
             )
             start = (page - 1) * page_size
             results = [
@@ -76,8 +95,26 @@ def register_restaurant_tools(server) -> None:
                 )
                 for match in matches[start : start + page_size]
             ]
-            return RestaurantSearchResponse(
-                results=results, page=page, page_size=page_size, total=len(matches)
+            return MCPRestaurantSearchResponse(
+                results=results,
+                page=page,
+                page_size=page_size,
+                total=len(matches),
+                diagnostics=RestaurantSearchDiagnosticsResponse(
+                    city=city,
+                    availability=availability,
+                    cuisine=cuisine,
+                    min_rating=min_rating,
+                    max_price=max_price,
+                    open_now=open_now,
+                    page=page,
+                    page_size=page_size,
+                    user_diet=user.diet,
+                    user_allergen_count=len(user.allergens or []),
+                    filter_counts=RestaurantSearchFilterCountsResponse(
+                        **filter_counts.__dict__
+                    ),
+                ),
             )
         finally:
             db.close()
