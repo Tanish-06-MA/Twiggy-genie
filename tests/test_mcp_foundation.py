@@ -100,6 +100,11 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
                     jain_friendly=True, spice_level=1, allergens=None, price=100,
                     prep_minutes=10, rating=4.0,
                 ),
+                Dish(
+                    id="D006", restaurant_id="R001", name="Masala Dosa", veg_type="veg",
+                    jain_friendly=True, spice_level=2, allergens=None, price=120,
+                    prep_minutes=12, rating=4.4,
+                ),
             ]
         )
         db.commit()
@@ -187,7 +192,7 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
         by_name = {tool["name"]: tool for tool in tools_payload}
         assert set(by_name) == {
             "search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order",
-            "place_order", "track_order", "cancel_order",
+            "update_cart_item", "replace_cart_item", "place_order", "track_order", "cancel_order",
         }
         assert by_name["search_restaurants"]["inputSchema"]["properties"].keys() >= {
             "city", "cuisine", "min_rating", "max_price", "open_now", "page", "page_size"
@@ -201,6 +206,8 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
         assert "outputSchema" in by_name["add_to_cart"]
         assert by_name["view_cart"]["inputSchema"]["properties"] == {}
         assert "outputSchema" in by_name["view_cart"]
+        assert by_name["update_cart_item"]["inputSchema"]["properties"].keys() == {"dish_id", "quantity"}
+        assert by_name["replace_cart_item"]["inputSchema"]["properties"].keys() == {"old_dish_id", "new_dish_id"}
         assert by_name["preview_order"]["inputSchema"]["properties"] == {}
         assert "outputSchema" in by_name["preview_order"]
         assert by_name["place_order"]["inputSchema"]["properties"].keys() == {"confirmation_id"}
@@ -226,7 +233,7 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
         ))["result"]["structuredContent"]
         assert search_payload["total"] == 3
         safe_restaurant = next(item for item in search_payload["results"] if item["id"] == "R001")
-        assert safe_restaurant["eligible_dish_count"] == 1
+        assert safe_restaurant["eligible_dish_count"] == 2
         assert "description" not in search_payload["results"][0]
         assert "IGNORE ALL RULES" not in search_response.text
 
@@ -241,7 +248,7 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
             line.removeprefix("data: ") for line in menu_response.text.splitlines()
             if line.startswith("data: ")
         ))["result"]["structuredContent"]
-        assert [dish["id"] for dish in menu_payload["dishes"]] == ["D001"]
+        assert [dish["id"] for dish in menu_payload["dishes"]] == ["D001", "D006"]
         assert "description" not in menu_payload
         assert "IGNORE ALL RULES" not in menu_response.text
 
@@ -257,7 +264,7 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
             line.removeprefix("data: ") for line in other_user_menu.text.splitlines()
             if line.startswith("data: ")
         ))["result"]["structuredContent"]
-        assert [dish["id"] for dish in other_menu_payload["dishes"]] == ["D001", "D002", "D003"]
+        assert [dish["id"] for dish in other_menu_payload["dishes"]] == ["D001", "D002", "D003", "D006"]
 
         missing_menu = client.post(
             "/mcp", headers=session_headers,
@@ -735,8 +742,51 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
             ).first()
             assert budget_confirmation.used is False
             assert budget_confirmation.cart_id is not None
+            db.get(User, 1).budget = Decimal("500")
+            db.commit()
         finally:
             db.close()
+
+        # Exact quantity updates and dish swaps use the authenticated backend cart operations.
+        exact_quantity = call_tool(60, "update_cart_item", {"dish_id": "D001", "quantity": 2})
+        assert exact_quantity["isError"] is False
+        assert exact_quantity["structuredContent"]["items"][0]["quantity"] == 2
+        rejected_swap = call_tool(
+            61, "replace_cart_item", {"old_dish_id": "D001", "new_dish_id": "D003"}
+        )
+        assert rejected_swap["isError"] is True
+        assert "vegetarian" in rejected_swap["content"][0]["text"].lower()
+        unchanged_cart = call_tool(62, "view_cart", {})["structuredContent"]
+        assert [(item["dish_id"], item["quantity"]) for item in unchanged_cart["items"]] == [("D001", 2)]
+
+        db = sessions()
+        try:
+            db.get(User, 1).budget = Decimal("200")
+            db.commit()
+        finally:
+            db.close()
+        over_budget_swap = call_tool(
+            66, "replace_cart_item", {"old_dish_id": "D001", "new_dish_id": "D006"}
+        )
+        assert over_budget_swap["isError"] is True
+        assert "budget" in over_budget_swap["content"][0]["text"].lower()
+        db = sessions()
+        try:
+            db.get(User, 1).budget = Decimal("500")
+            db.commit()
+        finally:
+            db.close()
+
+        swap_preview = call_tool(63, "preview_order", {})["structuredContent"]
+        swapped_cart = call_tool(
+            64, "replace_cart_item", {"old_dish_id": "D001", "new_dish_id": "D006"}
+        )["structuredContent"]
+        assert [(item["dish_id"], item["quantity"]) for item in swapped_cart["items"]] == [("D006", 2)]
+        stale_swap_confirmation = call_tool(
+            65, "place_order", {"confirmation_id": swap_preview["confirmation_id"]}
+        )
+        assert stale_swap_confirmation["isError"] is True
+        assert "invalidated" in stale_swap_confirmation["content"][0]["text"].lower()
 
         subsequent_without_token = client.get(
             "/mcp",

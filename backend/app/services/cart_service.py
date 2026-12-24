@@ -178,6 +178,51 @@ def update_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
     return db.scalar(_owned_cart_statement(user.id))
 
 
+def replace_item(db: Session, user: User, old_dish_id: str, new_dish_id: str) -> Cart:
+    """Atomically swap a cart line while rechecking all current cart guardrails."""
+    user = authoritative_user_for_update(db, user)
+    cart = db.scalar(_owned_cart_statement(user.id).with_for_update())
+    old_item = next((item for item in cart.items if item.dish_id == old_dish_id), None) if cart else None
+    if old_item is None:
+        raise CartError(404, "The dish to replace is not in your cart.")
+    if old_dish_id == new_dish_id:
+        raise CartError(422, "Choose a different replacement dish.")
+
+    new_dish, new_restaurant = _dish_and_restaurant(db, user, new_dish_id)
+    if new_restaurant.id != cart.restaurant_id:
+        raise CartError(409, "Replacement dish must be from the current cart restaurant.")
+
+    try:
+        old_quantity = old_item.quantity
+        existing_new_item = next(
+            (item for item in cart.items if item.dish_id == new_dish_id), None
+        )
+        final_quantity = old_quantity + (existing_new_item.quantity if existing_new_item else 0)
+        if final_quantity > MAX_ITEM_QUANTITY:
+            raise CartError(422, f"A dish quantity cannot exceed {MAX_ITEM_QUANTITY}.")
+
+        subtotal = sum(
+            (Decimal(item.dish.price) * item.quantity for item in cart.items if item != old_item),
+            Decimal("0"),
+        ) + Decimal(new_dish.price) * old_quantity
+        _ensure_budget(user, subtotal)
+
+        if existing_new_item:
+            existing_new_item.quantity = final_quantity
+        else:
+            cart.items.append(CartItem(dish_id=new_dish_id, quantity=old_quantity))
+        cart.items.remove(old_item)
+        _invalidate_cart_confirmations(db, cart.id)
+        db.commit()
+    except CartError:
+        db.rollback()
+        raise
+    except IntegrityError:
+        db.rollback()
+        raise CartError(409, "Cart changed concurrently. Please retry the request.") from None
+    return db.scalar(_owned_cart_statement(user.id))
+
+
 def remove_item(db: Session, user: User, dish_id: str) -> Cart:
     user = authoritative_user_for_update(db, user)
     cart = db.scalar(_owned_cart_statement(user.id).with_for_update())

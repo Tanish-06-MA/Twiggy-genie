@@ -167,6 +167,39 @@ def test_agent_rejects_another_users_conversation(agent_api, monkeypatch):
     assert denied.status_code == 404
 
 
+def test_agent_keeps_multi_turn_context_for_clarification(agent_api, monkeypatch):
+    client, token, _, _ = agent_api
+    seen_turns = []
+
+    async def fake_turn(messages, bearer_token):
+        seen_turns.append(list(messages))
+        answer_text = "Which cart item should I change?" if len(seen_turns) == 1 else "I’ll check the cart and update that item to 2."
+        answer = AIMessage(content=answer_text)
+        return agent_graph.AgentRun(
+            messages=[*messages, answer], trace=build_agent_trace([answer], 1)
+        )
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fake_turn)
+    first = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {token}"},
+        json={"message": "Make it 2"},
+    ).json()
+    second = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {token}"},
+        json={"message": "Masala Dosa", "conversation_id": first["conversation_id"]},
+    ).json()
+
+    assert first["response"] == "Which cart item should I change?"
+    assert second["response"] == "I’ll check the cart and update that item to 2."
+    assert [message.content for message in seen_turns[1][-3:]] == [
+        "Make it 2", "Which cart item should I change?", "Masala Dosa"
+    ]
+    assert "Ask one concise clarification only" in agent_graph.AGENT_SYSTEM_PROMPT
+    assert "never invent a restaurant, dish, quantity, or user preference" in agent_graph.AGENT_SYSTEM_PROMPT
+
+
 def test_agent_request_does_not_accept_user_id(agent_api):
     client, user_token, _, _ = agent_api
     response = client.post(
@@ -499,6 +532,24 @@ def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
                         },
                     ),
                     SimpleNamespace(
+                        name="update_cart_item",
+                        description="Set the quantity.",
+                        input_schema={
+                            "type": "object",
+                            "properties": {"dish_id": {"type": "string"}, "quantity": {"type": "integer"}},
+                            "required": ["dish_id", "quantity"],
+                        },
+                    ),
+                    SimpleNamespace(
+                        name="replace_cart_item",
+                        description="Replace a dish.",
+                        input_schema={
+                            "type": "object",
+                            "properties": {"old_dish_id": {"type": "string"}, "new_dish_id": {"type": "string"}},
+                            "required": ["old_dish_id", "new_dish_id"],
+                        },
+                    ),
+                    SimpleNamespace(
                         name="preview_order",
                         description="Preview the cart.",
                         input_schema={"type": "object", "properties": {}},
@@ -535,20 +586,31 @@ def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
     monkeypatch.setenv("TWIGGY_MCP_URL", "https://twiggy.example/mcp")
     async def exercise_tools():
         receipts = []
-        tools = await mcp_client.get_agent_tools("verified-user-token", on_preview=receipts.append)
-        assert [tool.name for tool in tools] == ["search_restaurants", "add_to_cart", "preview_order"]
+        mutations = []
+        tools = await mcp_client.get_agent_tools(
+            "verified-user-token", on_preview=receipts.append,
+            on_cart_mutation=lambda: mutations.append(True),
+        )
+        assert [tool.name for tool in tools] == [
+            "search_restaurants", "add_to_cart", "update_cart_item", "replace_cart_item", "preview_order"
+        ]
         search_args = tools[0].args_schema.model_validate({})
         assert search_args.model_dump() == {"city": None, "open_now": False, "page": 1}
         result = await tools[1].ainvoke({"dish_id": "D001", "quantity": 2})
         assert result == {"cart_id": 1}
-        preview_result = await tools[2].ainvoke({})
+        await tools[2].ainvoke({"dish_id": "D001", "quantity": 2})
+        await tools[3].ainvoke({"old_dish_id": "D001", "new_dish_id": "D002"})
+        preview_result = await tools[4].ainvoke({})
         assert "confirmation_id" not in preview_result
         assert receipts[0].confirmation_id == "backend-only-confirmation"
+        assert len(mutations) == 3
 
     asyncio.run(exercise_tools())
     assert captured["clients"][0].endpoint == "https://twiggy.example/mcp"
     assert captured["calls"] == [
         ("verified-user-token", "add_to_cart", {"dish_id": "D001", "quantity": 2}),
+        ("verified-user-token", "update_cart_item", {"dish_id": "D001", "quantity": 2}),
+        ("verified-user-token", "replace_cart_item", {"old_dish_id": "D001", "new_dish_id": "D002"}),
         ("verified-user-token", "preview_order", {}),
     ]
 
