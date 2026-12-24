@@ -1,10 +1,13 @@
 import asyncio
 import os
 from decimal import Decimal
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+import httpx
+from groq import RateLimitError
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
@@ -14,12 +17,17 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app.agent import mcp_client
 from backend.app.agent import graph as agent_graph
+from backend.app.agent.mcp_client import PreviewReceipt
 from backend.app.agent.state import conversation_store
 from backend.app.agent.trace import build_agent_trace
 from backend.app.auth.security import create_access_token
 from backend.app.database import Base, get_db
 from backend.app.main import app
 from backend.app.models import User
+from backend.app.models import Dish, Restaurant
+from backend.app.services.cart_service import add_item
+from backend.app.services.order_preview import create_order_preview
+from backend.app.services.order_placement import place_order
 
 
 @pytest.fixture
@@ -57,6 +65,20 @@ def agent_api(monkeypatch):
                 ),
             ]
         )
+        db.add(
+            Restaurant(
+                id="R101", name="Test Tiffin", city="Bengaluru", cuisine="South Indian",
+                description="Test restaurant", lat=12.9, lng=77.6, rating=4.5,
+                open_hours="00:00-23:59", is_open=True, price_band=1,
+            )
+        )
+        db.add(
+            Dish(
+                id="D101", restaurant_id="R101", name="Veg Idli", veg_type="veg",
+                jain_friendly=True, spice_level=0, allergens=None, price=100,
+                prep_minutes=10, rating=4.5,
+            )
+        )
         db.commit()
 
     def override_get_db():
@@ -70,7 +92,7 @@ def agent_api(monkeypatch):
     try:
         # Avoid restarting the singleton MCP lifespan manager; MCP integration is
         # exercised separately through the SDK client fake below.
-        yield TestClient(app, base_url="http://localhost"), create_access_token(101), create_access_token(102)
+        yield TestClient(app, base_url="http://localhost"), create_access_token(101), create_access_token(102), sessions
     finally:
         app.dependency_overrides.pop(get_db, None)
         Base.metadata.drop_all(engine)
@@ -78,13 +100,13 @@ def agent_api(monkeypatch):
 
 
 def test_agent_route_requires_authentication(agent_api):
-    client, _, _ = agent_api
+    client, _, _, _ = agent_api
     response = client.post("/api/agent/chat", json={"message": "Find dinner"})
     assert response.status_code == 401
 
 
 def test_agent_route_reuses_authenticated_user_and_returns_conversation(agent_api, monkeypatch):
-    client, user_token, _ = agent_api
+    client, user_token, _, _ = agent_api
     captured = {}
 
     async def fake_turn(messages, bearer_token):
@@ -111,7 +133,7 @@ def test_agent_route_reuses_authenticated_user_and_returns_conversation(agent_ap
 
 
 def test_agent_rejects_another_users_conversation(agent_api, monkeypatch):
-    client, user_one_token, user_two_token = agent_api
+    client, user_one_token, user_two_token, _ = agent_api
     conversation_id = uuid4()
 
     async def fake_turn(messages, bearer_token):
@@ -146,13 +168,289 @@ def test_agent_rejects_another_users_conversation(agent_api, monkeypatch):
 
 
 def test_agent_request_does_not_accept_user_id(agent_api):
-    client, user_token, _ = agent_api
+    client, user_token, _, _ = agent_api
     response = client.post(
         "/api/agent/chat",
         headers={"authorization": f"Bearer {user_token}"},
         json={"message": "Find dinner", "user_id": 102},
     )
     assert response.status_code == 422
+
+
+def _preview_receipt(expiry=None):
+    return PreviewReceipt(
+        confirmation_id="confirmation-from-backend",
+        expires_at=expiry or (datetime.now(timezone.utc) + timedelta(minutes=5)),
+        summary={
+            "restaurant": {"id": "R101", "name": "Test Tiffin"},
+            "items": [{"name": "Veg Idli", "quantity": 1, "unit_price": "100", "line_total": "100"}],
+            "subtotal": "100",
+        },
+    )
+
+
+def _install_preview_turn(monkeypatch, receipt=None):
+    receipt = receipt or _preview_receipt()
+
+    async def fake_turn(messages, bearer_token):
+        answer = AIMessage(content="Preview prepared.")
+        return agent_graph.AgentRun(
+            messages=[*messages, answer], trace=build_agent_trace([answer], 1), preview_receipt=receipt
+        )
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fake_turn)
+    return receipt
+
+
+def test_yes_after_preview_places_once_through_backend_confirmation_service(agent_api, monkeypatch):
+    client, user_token, _, sessions = agent_api
+    with sessions() as db:
+        user = db.get(User, 101)
+        add_item(db, user, "D101", 1)
+        real_preview = create_order_preview(db, user)
+    receipt = PreviewReceipt(
+        confirmation_id=real_preview["confirmation_id"],
+        expires_at=real_preview["expires_at"].replace(tzinfo=timezone.utc),
+        summary={key: value for key, value in real_preview.items() if key != "confirmation_id"},
+    )
+    _install_preview_turn(monkeypatch, receipt)
+    placed = []
+
+    async def real_backend_place(forwarded_token, confirmation_id):
+        assert forwarded_token == user_token
+        with sessions() as db:
+            result = place_order(db, db.get(User, 101), confirmation_id)
+            placed.append(result)
+            return result
+
+    monkeypatch.setattr("backend.app.agent.router.place_order_with_confirmation", real_backend_place)
+    preview_response = client.post(
+        "/api/agent/chat", headers={"authorization": f"Bearer {user_token}"}, json={"message": "Order idli",}
+    ).json()
+    assert receipt.confirmation_id not in preview_response["response"]
+    confirmation_response = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {user_token}"},
+        json={"message": "YES", "conversation_id": preview_response["conversation_id"]},
+    )
+    assert confirmation_response.status_code == 200
+    assert confirmation_response.json()["order_result"]["order_id"] == placed[0]["order_id"]
+    assert len(placed) == 1
+    repeated = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {user_token}"},
+        json={"message": "YES", "conversation_id": preview_response["conversation_id"]},
+    )
+    assert repeated.status_code == 200
+    assert len(placed) == 1
+
+
+def test_yes_without_pending_preview_does_not_place(agent_api, monkeypatch):
+    client, token, _, _ = agent_api
+    async def fail_if_called(*_):
+        raise AssertionError("placement must not run")
+    monkeypatch.setattr("backend.app.agent.router.place_order_with_confirmation", fail_if_called)
+    response = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "YES"})
+    assert response.status_code == 200
+    assert "no pending" in response.json()["response"].lower()
+
+
+def test_no_clears_pending_confirmation(agent_api, monkeypatch):
+    client, token, _, _ = agent_api
+    _install_preview_turn(monkeypatch)
+    preview = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "Prepare order"}).json()
+    response = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "NO", "conversation_id": preview["conversation_id"]})
+    assert "cancelled" in response.json()["response"].lower()
+    assert conversation_store.read(UUID(preview["conversation_id"]), 101)["pending_confirmation"] is None
+
+
+def test_ambiguous_confirmation_does_not_place_and_clears_pending(agent_api, monkeypatch):
+    client, token, _, _ = agent_api
+    _install_preview_turn(monkeypatch)
+    async def fail_if_called(*_):
+        raise AssertionError("ambiguous response must not place")
+    monkeypatch.setattr("backend.app.agent.router.place_order_with_confirmation", fail_if_called)
+    preview = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "Prepare order"}).json()
+    response = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "sounds good", "conversation_id": preview["conversation_id"]})
+    assert "not a clear confirmation" in response.json()["response"].lower()
+    assert conversation_store.read(UUID(preview["conversation_id"]), 101)["pending_confirmation"] is None
+
+
+def test_expired_confirmation_is_rejected(agent_api, monkeypatch):
+    client, token, _, _ = agent_api
+    _install_preview_turn(monkeypatch, _preview_receipt(datetime.now(timezone.utc) - timedelta(seconds=1)))
+    async def fail_if_called(*_):
+        raise AssertionError("expired preview must not place")
+    monkeypatch.setattr("backend.app.agent.router.place_order_with_confirmation", fail_if_called)
+    preview = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "Prepare order"}).json()
+    response = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "YES", "conversation_id": preview["conversation_id"]})
+    assert "expired" in response.json()["response"].lower()
+
+
+def test_cross_thread_and_cross_user_yes_cannot_use_pending_confirmation(agent_api, monkeypatch):
+    client, user_one, user_two, _ = agent_api
+    _install_preview_turn(monkeypatch)
+    calls = []
+    async def fake_place(token, confirmation_id):
+        calls.append((token, confirmation_id))
+        return {"order_id": 1}
+    monkeypatch.setattr("backend.app.agent.router.place_order_with_confirmation", fake_place)
+    preview = client.post("/api/agent/chat", headers={"authorization": f"Bearer {user_one}"}, json={"message": "Prepare order"}).json()
+    cross_thread = client.post("/api/agent/chat", headers={"authorization": f"Bearer {user_one}"}, json={"message": "YES", "conversation_id": str(uuid4())})
+    assert cross_thread.status_code == 404
+    cross_user = client.post("/api/agent/chat", headers={"authorization": f"Bearer {user_two}"}, json={"message": "YES", "conversation_id": preview["conversation_id"]})
+    assert cross_user.status_code == 404
+    assert calls == []
+
+
+def test_cart_change_after_preview_invalidates_backend_confirmation(agent_api, monkeypatch):
+    client, token, _, sessions = agent_api
+    with sessions() as db:
+        add_item(db, db.get(User, 101), "D101", 1)
+        preview = create_order_preview(db, db.get(User, 101))
+        confirmation_id = preview["confirmation_id"]
+        add_item(db, db.get(User, 101), "D101", 1)
+    with sessions() as db:
+        with pytest.raises(Exception, match="invalidated"):
+            place_order(db, db.get(User, 101), confirmation_id)
+
+
+def test_place_order_is_not_in_llm_tool_allowlist():
+    assert "place_order" not in mcp_client.AGENT_TOOL_NAMES
+
+
+def test_expected_mcp_business_error_is_given_to_llm_to_explain(monkeypatch):
+    class FakeClient:
+        def __init__(self, endpoint, *, auth):
+            self.auth = auth
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[SimpleNamespace(
+                name="add_to_cart",
+                description="Add an item.",
+                input_schema={"type": "object", "properties": {
+                    "dish_id": {"type": "string"}, "quantity": {"type": "integer"}
+                }, "required": ["dish_id", "quantity"]},
+            )])
+
+        async def call_tool(self, name, arguments):
+            return SimpleNamespace(
+                is_error=True,
+                structured_content=None,
+                content=[SimpleNamespace(text="Cannot add items from a closed restaurant.")],
+            )
+
+    class ExplainingModel:
+        def __init__(self):
+            self.seen_error = None
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            assert [tool.name for tool in tools] == ["add_to_cart"]
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="", tool_calls=[{
+                    "name": "add_to_cart", "args": {"dish_id": "D001", "quantity": 1}, "id": "call-1"
+                }])
+            tool_message = next(message for message in messages if isinstance(message, ToolMessage))
+            self.seen_error = tool_message.content
+            return AIMessage(content="That restaurant is closed. I can find an open alternative.")
+
+    monkeypatch.setattr(mcp_client, "Client", FakeClient)
+    model = ExplainingModel()
+
+    async def exercise():
+        tools = await mcp_client.get_agent_tools("verified-token")
+        graph = agent_graph.build_agent_graph(tools, model=model)
+        return await graph.ainvoke({"messages": [AIMessage(content="Add this dish")]})
+
+    result = asyncio.run(exercise())
+    assert "Cannot add items from a closed restaurant." in model.seen_error
+    assert result["messages"][-1].content == "That restaurant is closed. I can find an open alternative."
+
+
+def test_unexpected_tool_failure_propagates_out_of_graph():
+    async def broken_tool(value: str) -> str:
+        raise RuntimeError("internal database detail")
+
+    tool = StructuredTool.from_function(
+        name="broken_tool", description="A failing test tool.", coroutine=broken_tool
+    )
+
+    class CallingModel:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            return AIMessage(content="", tool_calls=[{
+                "name": "broken_tool", "args": {"value": "x"}, "id": "call-1"
+            }])
+
+    graph = agent_graph.build_agent_graph([tool], model=CallingModel())
+    with pytest.raises(RuntimeError, match="internal database detail"):
+        asyncio.run(graph.ainvoke({"messages": [AIMessage(content="Run it")]}))
+
+
+def test_unexpected_agent_failure_is_generic_and_safely_logged(agent_api, monkeypatch, caplog):
+    client, token, _, _ = agent_api
+
+    async def fail_turn(*_):
+        raise RuntimeError("private infrastructure detail")
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fail_turn)
+    response = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {token}"},
+        json={"message": "Add this dish"},
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"] == "The agent could not complete this request."
+    assert "private infrastructure detail" not in response.text
+    assert "RuntimeError" in caplog.text
+    assert "private infrastructure detail" not in caplog.text
+
+
+@pytest.mark.parametrize("retry_after", ["23", None])
+def test_groq_rate_limit_returns_safe_429_and_only_forwards_retry_after(
+    agent_api, monkeypatch, retry_after
+):
+    client, token, _, _ = agent_api
+    headers = {"retry-after": retry_after} if retry_after is not None else {}
+    upstream_response = httpx.Response(
+        429,
+        headers=headers,
+        request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+    )
+    rate_limit = RateLimitError(
+        "provider details and request metadata", response=upstream_response, body=None
+    )
+
+    async def rate_limited_turn(*_):
+        raise rate_limit
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", rate_limited_turn)
+    response = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {token}"},
+        json={"message": "Find dinner"},
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == (
+        "Our AI service is currently handling too many requests. "
+        "Please wait a little and try again."
+    )
+    assert response.headers.get("retry-after") == retry_after
+    assert "provider details" not in response.text
 
 
 def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
@@ -201,6 +499,11 @@ def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
                         },
                     ),
                     SimpleNamespace(
+                        name="preview_order",
+                        description="Preview the cart.",
+                        input_schema={"type": "object", "properties": {}},
+                    ),
+                    SimpleNamespace(
                         name="place_order",
                         description="Place an order.",
                         input_schema={"type": "object", "properties": {}},
@@ -210,6 +513,18 @@ def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
 
         async def call_tool(self, name, arguments):
             captured["calls"].append((self.auth._token, name, arguments))
+            if name == "preview_order":
+                return SimpleNamespace(
+                    is_error=False,
+                    structured_content={
+                        "confirmation_id": "backend-only-confirmation",
+                        "expires_at": "2030-01-01T00:00:00Z",
+                        "restaurant": {"name": "Test Tiffin"},
+                        "items": [],
+                        "subtotal": "0",
+                    },
+                    content=[],
+                )
             return SimpleNamespace(
                 is_error=False,
                 structured_content={"cart_id": 1},
@@ -219,17 +534,22 @@ def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
     monkeypatch.setattr(mcp_client, "Client", FakeClient)
     monkeypatch.setenv("TWIGGY_MCP_URL", "https://twiggy.example/mcp")
     async def exercise_tools():
-        tools = await mcp_client.get_agent_tools("verified-user-token")
-        assert [tool.name for tool in tools] == ["search_restaurants", "add_to_cart"]
+        receipts = []
+        tools = await mcp_client.get_agent_tools("verified-user-token", on_preview=receipts.append)
+        assert [tool.name for tool in tools] == ["search_restaurants", "add_to_cart", "preview_order"]
         search_args = tools[0].args_schema.model_validate({})
         assert search_args.model_dump() == {"city": None, "open_now": False, "page": 1}
         result = await tools[1].ainvoke({"dish_id": "D001", "quantity": 2})
         assert result == {"cart_id": 1}
+        preview_result = await tools[2].ainvoke({})
+        assert "confirmation_id" not in preview_result
+        assert receipts[0].confirmation_id == "backend-only-confirmation"
 
     asyncio.run(exercise_tools())
     assert captured["clients"][0].endpoint == "https://twiggy.example/mcp"
     assert captured["calls"] == [
-        ("verified-user-token", "add_to_cart", {"dish_id": "D001", "quantity": 2})
+        ("verified-user-token", "add_to_cart", {"dish_id": "D001", "quantity": 2}),
+        ("verified-user-token", "preview_order", {}),
     ]
 
 

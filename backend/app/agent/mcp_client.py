@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from langchain_core.tools import StructuredTool, ToolException
@@ -20,6 +23,41 @@ AGENT_TOOL_NAMES = frozenset(
         "cancel_order",
     }
 )
+
+
+@dataclass(frozen=True)
+class PreviewReceipt:
+    confirmation_id: str
+    expires_at: datetime
+    summary: dict[str, Any]
+
+
+class MCPToolCallError(RuntimeError):
+    pass
+
+
+def _preview_receipt(payload: Any) -> PreviewReceipt:
+    if not isinstance(payload, dict):
+        raise ToolException("Order preview returned an invalid structured response.")
+    confirmation_id = payload.get("confirmation_id")
+    expires_at_value = payload.get("expires_at")
+    if not isinstance(confirmation_id, str) or not confirmation_id:
+        raise ToolException("Order preview did not return a confirmation ID.")
+    if not isinstance(expires_at_value, str):
+        raise ToolException("Order preview did not return an expiry time.")
+    try:
+        expires_at = datetime.fromisoformat(expires_at_value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ToolException("Order preview returned an invalid expiry time.") from None
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    else:
+        expires_at = expires_at.astimezone(timezone.utc)
+    return PreviewReceipt(
+        confirmation_id=confirmation_id,
+        expires_at=expires_at,
+        summary={key: value for key, value in payload.items() if key != "confirmation_id"},
+    )
 
 
 def _field_type(schema: dict[str, Any]) -> Any:
@@ -76,7 +114,12 @@ def _tool_description(tool: Any) -> str:
     return tool.description or f"Call the authenticated {tool.name} MCP tool."
 
 
-async def get_agent_tools(bearer_token: str) -> list[StructuredTool]:
+async def get_agent_tools(
+    bearer_token: str,
+    *,
+    on_preview: Callable[[PreviewReceipt], None] | None = None,
+    on_cart_mutation: Callable[[], None] | None = None,
+) -> list[StructuredTool]:
     """Load allowlisted tools from the authenticated MCP endpoint."""
     endpoint = os.getenv("TWIGGY_MCP_URL", "http://127.0.0.1:8000/mcp")
     async with Client(endpoint, auth=BearerAuth(bearer_token)) as client:
@@ -98,7 +141,17 @@ async def get_agent_tools(bearer_token: str) -> list[StructuredTool]:
                 )
                 raise ToolException(detail or f"MCP tool {_tool_name} failed.")
             if result.structured_content is not None:
-                return result.structured_content
+                structured_content = result.structured_content
+                if _tool_name == "preview_order":
+                    receipt = _preview_receipt(structured_content)
+                    if on_preview is not None:
+                        on_preview(receipt)
+                    return receipt.summary
+                if _tool_name == "add_to_cart" and on_cart_mutation is not None:
+                    on_cart_mutation()
+                return structured_content
+            if _tool_name == "add_to_cart" and on_cart_mutation is not None:
+                on_cart_mutation()
             return "\n".join(
                 block.text for block in result.content if hasattr(block, "text")
             )
@@ -115,3 +168,28 @@ async def get_agent_tools(bearer_token: str) -> list[StructuredTool]:
     if not tools:
         raise RuntimeError("No permitted Twiggy Genie MCP tools were found.")
     return tools
+
+
+async def place_order_with_confirmation(
+    bearer_token: str, confirmation_id: str
+) -> dict[str, Any]:
+    """Trusted application-only placement; this function is never bound to the LLM."""
+    endpoint = os.getenv("TWIGGY_MCP_URL", "http://127.0.0.1:8000/mcp")
+    async with Client(endpoint, auth=BearerAuth(bearer_token)) as client:
+        available_tools = await client.list_tools()
+        if not any(tool.name == "place_order" for tool in available_tools.tools):
+            raise MCPToolCallError("Order placement is unavailable on the MCP server.")
+        result = await client.call_tool(
+            "place_order", {"confirmation_id": confirmation_id}
+        )
+    if result.is_error:
+        detail = "; ".join(
+            block.text for block in result.content if hasattr(block, "text")
+        )
+        raise MCPToolCallError(detail or "The order confirmation was rejected.")
+    if not isinstance(result.structured_content, dict):
+        raise MCPToolCallError("Order placement returned an invalid structured response.")
+    order_id = result.structured_content.get("order_id")
+    if isinstance(order_id, bool) or not isinstance(order_id, int) or order_id < 1:
+        raise MCPToolCallError("Order placement returned an invalid order ID.")
+    return result.structured_content

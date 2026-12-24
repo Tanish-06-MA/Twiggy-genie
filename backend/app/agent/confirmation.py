@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from enum import Enum
+from typing import Any
+
+from backend.app.agent.mcp_client import PreviewReceipt
+
+
+class ConfirmationIntent(str, Enum):
+    YES = "yes"
+    NO = "no"
+    AMBIGUOUS = "ambiguous"
+    OTHER = "other"
+
+
+_YES_PHRASES = {
+    "yes",
+    "yes please",
+    "yes place it",
+    "yes place the order",
+    "yes proceed",
+    "confirm",
+    "confirm order",
+    "i confirm",
+    "place the order",
+    "proceed with order",
+}
+_NO_PHRASES = {
+    "no",
+    "no thanks",
+    "no thank you",
+    "cancel",
+    "cancel order",
+    "cancel the preview",
+    "do not place it",
+    "don't place it",
+}
+_AMBIGUOUS_PHRASES = {
+    "maybe",
+    "maybe yes",
+    "probably",
+    "okay",
+    "ok",
+    "sure",
+    "sounds good",
+    "i think so",
+    "i guess so",
+    "yeah",
+    "yep",
+    "go ahead",
+}
+
+
+def _normalize(message: str) -> str:
+    message = message.casefold().replace("\u2019", "'").strip()
+    message = re.sub(r"[.!?,;:]+", " ", message)
+    return " ".join(message.split())
+
+
+def classify_confirmation(message: str) -> ConfirmationIntent:
+    normalized = _normalize(message)
+    if normalized in _YES_PHRASES:
+        return ConfirmationIntent.YES
+    if normalized in _NO_PHRASES:
+        return ConfirmationIntent.NO
+    if normalized in _AMBIGUOUS_PHRASES or re.match(
+        r"^(yes|yeah|yep|no|nope)\b", normalized
+    ):
+        return ConfirmationIntent.AMBIGUOUS
+    return ConfirmationIntent.OTHER
+
+
+def preview_fingerprint(preview: dict[str, Any]) -> str:
+    encoded = json.dumps(preview, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def pending_from_receipt(receipt: PreviewReceipt):
+    from backend.app.agent.state import PendingConfirmation
+
+    return PendingConfirmation(
+        confirmation_id=receipt.confirmation_id,
+        expires_at=receipt.expires_at,
+        preview=receipt.summary,
+        preview_fingerprint=preview_fingerprint(receipt.summary),
+    )
+
+
+def format_preview_for_confirmation(receipt: PreviewReceipt) -> str:
+    preview = receipt.summary
+    restaurant = preview.get("restaurant") or {}
+    restaurant_name = restaurant.get("name", "the selected restaurant")
+    lines = [f"Order preview for {restaurant_name}:"]
+    for item in preview.get("items", []):
+        name = item.get("name", "Item")
+        quantity = item.get("quantity", 0)
+        unit_price = item.get("unit_price", "?")
+        line_total = item.get("line_total", "?")
+        lines.append(f"- {name} x {quantity} \u2014 INR {line_total} (INR {unit_price} each)")
+    lines.append(f"Total: INR {preview.get('subtotal', '?')}")
+    expiry = receipt.expires_at.isoformat().replace("+00:00", " UTC")
+    lines.append(f"This preview expires at {expiry}.")
+    lines.append("Reply YES to place this exact order, or NO to discard this preview.")
+    return "\n".join(lines)
