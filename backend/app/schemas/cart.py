@@ -1,7 +1,8 @@
-from datetime import datetime
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from backend.app.schemas.types import UtcDateTime
 
 
 class CartItemCreate(BaseModel):
@@ -34,5 +35,5 @@ class CartResponse(BaseModel):
     items: list[CartItemResponse]
     subtotal: Decimal
     budget: Decimal
-    created_at: datetime | None = None
-    updated_at: datetime | None = None
+    created_at: UtcDateTime | None = None
+    updated_at: UtcDateTime | None = None

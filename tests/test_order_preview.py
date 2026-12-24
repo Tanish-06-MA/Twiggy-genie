@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -434,7 +434,7 @@ def test_accepted_order_can_be_cancelled_and_repeated_cancel_is_rejected(order_a
     with sessions() as db:
         order = db.get(Order, order_id)
         assert order.status == "cancelled"
-        assert order.cancelled_at.isoformat() == datetime.fromisoformat(timestamp).isoformat()
+        assert order.cancelled_at.replace(tzinfo=timezone.utc) == datetime.fromisoformat(timestamp)
 
 
 def test_cancel_order_requires_authentication(order_api):

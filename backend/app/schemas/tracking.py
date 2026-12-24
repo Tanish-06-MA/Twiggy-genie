@@ -1,9 +1,9 @@
-from datetime import datetime
 from decimal import Decimal
 
 from pydantic import BaseModel
 
 from backend.app.schemas.cart import CartItemResponse, CartRestaurantResponse
+from backend.app.schemas.types import UtcDateTime
 
 
 class OrderTrackingResponse(BaseModel):
@@ -12,5 +12,5 @@ class OrderTrackingResponse(BaseModel):
     items: list[CartItemResponse]
     subtotal: Decimal
     status: str
-    created_at: datetime
-    cancelled_at: datetime | None
+    created_at: UtcDateTime
+    cancelled_at: UtcDateTime | None

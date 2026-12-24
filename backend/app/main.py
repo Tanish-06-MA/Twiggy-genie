@@ -1,15 +1,28 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
+
+from mcp_server.server import mcp_asgi_app, mcp_server
+
 from .database import test_connection
 from .auth.router import router as auth_router
 from .eval.router import router as eval_router
 from .restaurants.router import router as restaurants_router
 from .carts.router import router as carts_router
 from .orders.router import router as orders_router
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async with mcp_server.session_manager.run():
+        yield
+
+
 app = FastAPI(
     title="Twiggy Genie",
     description="AI-powered food ordering commerce API",
-    version="1.0.0"
-    )
+    version="1.0.0",
+    lifespan=lifespan,
+)
 
 app.include_router(auth_router)
 app.include_router(eval_router)
@@ -44,3 +57,7 @@ def database_health():
             "status": "error",
             "database": "connection failed"
         }
+
+
+# Keep existing API routes first; the MCP ASGI app serves its /mcp route.
+app.mount("/", mcp_asgi_app)

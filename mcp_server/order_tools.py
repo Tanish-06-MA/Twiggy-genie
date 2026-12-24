@@ -1,0 +1,111 @@
+from typing import Annotated
+
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
+
+from backend.app.database import SessionLocal
+from backend.app.models.user import User
+from backend.app.schemas.order import OrderPreviewResponse
+from backend.app.schemas.placed_order import PlacedOrderResponse
+from backend.app.schemas.tracking import OrderTrackingResponse
+from backend.app.services.cart_service import CartError
+from backend.app.services.order_preview import ConfirmationError, create_order_preview
+from backend.app.services.order_placement import place_order as place_order_service
+from backend.app.services.order_tracking import (
+    cancel_order as cancel_order_service,
+    get_order,
+    order_response,
+)
+from mcp_server.auth import get_authenticated_user_id
+
+
+def register_order_tools(server) -> None:
+    @server.tool(
+        name="preview_order",
+        description="Revalidate the authenticated user's cart and create a short-lived order confirmation preview.",
+        structured_output=True,
+    )
+    def preview_order() -> OrderPreviewResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                preview = create_order_preview(db, user)
+            except CartError as exc:
+                raise ToolError(exc.detail) from None
+            return OrderPreviewResponse.model_validate(preview)
+        finally:
+            db.close()
+
+    @server.tool(
+        name="place_order",
+        description="Place an order using the authenticated user's current valid order confirmation.",
+        structured_output=True,
+    )
+    def place_order(
+        confirmation_id: Annotated[
+            str,
+            Field(
+                min_length=36,
+                max_length=36,
+                pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+            ),
+        ],
+    ) -> PlacedOrderResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                result = place_order_service(db, user, confirmation_id)
+            except ConfirmationError as exc:
+                raise ToolError(str(exc)) from None
+            return PlacedOrderResponse.model_validate(result)
+        finally:
+            db.close()
+
+    @server.tool(
+        name="track_order",
+        description="Track an order owned by the authenticated user using the current order status simulator.",
+        structured_output=True,
+    )
+    def track_order(
+        order_id: Annotated[int, Field(gt=0)],
+    ) -> OrderTrackingResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            order = get_order(db, user, order_id)
+            if order is None:
+                raise ToolError("Order not found.")
+            return OrderTrackingResponse.model_validate(order_response(order))
+        finally:
+            db.close()
+
+    @server.tool(
+        name="cancel_order",
+        description="Cancel an order owned by the authenticated user while its current status allows cancellation.",
+        structured_output=True,
+    )
+    def cancel_order(
+        order_id: Annotated[int, Field(gt=0)],
+    ) -> OrderTrackingResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                order = cancel_order_service(db, user, order_id)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            if order is None:
+                raise ToolError("Order not found.")
+            return OrderTrackingResponse.model_validate(order_response(order))
+        finally:
+            db.close()

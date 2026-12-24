@@ -1,0 +1,49 @@
+from typing import Annotated
+
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
+
+from backend.app.database import SessionLocal
+from backend.app.models.user import User
+from backend.app.schemas.cart import CartResponse
+from backend.app.services.cart_service import CartError, add_item, cart_response, get_cart
+from mcp_server.auth import get_authenticated_user_id
+
+
+def register_cart_tools(server) -> None:
+    @server.tool(
+        name="add_to_cart",
+        description="Add a dish to the authenticated user's cart, enforcing current restaurant, dietary, allergen, quantity, and budget rules.",
+        structured_output=True,
+    )
+    def add_to_cart(
+        dish_id: Annotated[str, Field(min_length=1, max_length=10)],
+        quantity: Annotated[int, Field(gt=0, le=99)],
+    ) -> CartResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                cart = add_item(db, user, dish_id, quantity)
+            except CartError as exc:
+                raise ToolError(exc.detail) from None
+            return CartResponse.model_validate(cart_response(cart, user))
+        finally:
+            db.close()
+
+    @server.tool(
+        name="view_cart",
+        description="View the authenticated user's current cart and server-calculated prices and subtotal.",
+        structured_output=True,
+    )
+    def view_cart() -> CartResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            return CartResponse.model_validate(cart_response(get_cart(db, user), user))
+        finally:
+            db.close()
