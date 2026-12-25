@@ -10,11 +10,11 @@ from backend.app.models.restaurant import Restaurant
 from backend.app.models.user import User
 from backend.app.schemas.restaurant import (
     DishMenuItem,
+    MCPRestaurantSearchItem,
     MCPRestaurantSearchResponse,
     RestaurantMenuResponse,
     RestaurantSearchDiagnosticsResponse,
     RestaurantSearchFilterCountsResponse,
-    RestaurantSearchItem,
 )
 from backend.app.services.restaurant_catalog import (
     RestaurantSearchFilterCounts,
@@ -41,6 +41,10 @@ def register_restaurant_tools(server) -> None:
         name="search_restaurants",
         description=(
             "Search restaurants using catalog filters and the authenticated user's dietary and allergen restrictions. "
+            "The cuisine argument is for cuisine categories such as South Indian, North Indian, Chinese, or Biryani; "
+            "dietary labels such as vegetarian, veg, non-veg, eggetarian, and Jain are treated as stricter dish filters "
+            "in addition to the authenticated user's saved restrictions. Each result includes open_hours as the "
+            "scheduled daily local-time range and is_open as the current status evaluated in Asia/Kolkata. "
             "Use availability='any' when the user does not specify whether restaurants should be open or closed, "
             "availability='open' for open restaurants only, and availability='closed' for closed restaurants only."
         ),
@@ -83,7 +87,7 @@ def register_restaurant_tools(server) -> None:
             )
             start = (page - 1) * page_size
             results = [
-                RestaurantSearchItem(
+                MCPRestaurantSearchItem(
                     id=match.restaurant.id,
                     name=match.restaurant.name,
                     city=match.restaurant.city,
@@ -92,6 +96,7 @@ def register_restaurant_tools(server) -> None:
                     is_open=match.is_open_now,
                     eligible_dish_count=len(match.eligible_dishes),
                     lowest_eligible_dish_price=min(dish.price for dish in match.eligible_dishes),
+                    open_hours=match.restaurant.open_hours,
                 )
                 for match in matches[start : start + page_size]
             ]

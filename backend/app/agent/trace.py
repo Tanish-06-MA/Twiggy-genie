@@ -40,6 +40,7 @@ class RestaurantSearchDiagnostic(BaseModel):
     user_allergen_count: int | None
     filter_counts: RestaurantSearchFilterCounts | None
     returned_total: int | None
+    result_restaurant_names: list[str]
     open_result_count: int | None
     closed_result_count: int | None
 
@@ -159,7 +160,8 @@ def _restaurant_searches(
             if call.get("name") != "search_restaurants":
                 continue
             arguments = call.get("args") or {}
-            result_message = results_by_call.get(call.get("id"))
+            call_id = call.get("id")
+            result_message = results_by_call.get(call_id) if call_id else None
             payload = _tool_payload(result_message) if result_message else None
             restaurants = payload.get("results") if payload else None
             restaurants = restaurants if isinstance(restaurants, list) else []
@@ -212,6 +214,12 @@ def _restaurant_searches(
                         else None
                     ),
                     returned_total=total if isinstance(total, int) and not isinstance(total, bool) else None,
+                    result_restaurant_names=[
+                        restaurant["name"]
+                        for restaurant in restaurants
+                        if isinstance(restaurant, dict)
+                        and isinstance(restaurant.get("name"), str)
+                    ],
                     open_result_count=sum(
                         1 for restaurant in restaurants
                         if isinstance(restaurant, dict) and restaurant.get("is_open") is True
@@ -245,11 +253,10 @@ def build_agent_trace(
 
     input_price, input_invalid = _configured_price("TWIGGY_AGENT_INPUT_USD_PER_MILLION")
     output_price, output_invalid = _configured_price("TWIGGY_AGENT_OUTPUT_USD_PER_MILLION")
-    pricing_configured = input_price is not None and output_price is not None
     if input_invalid or output_invalid:
         cost_status = "pricing_invalid"
         estimated_cost = None
-    elif not pricing_configured:
+    elif input_price is None or output_price is None:
         cost_status = "pricing_not_configured"
         estimated_cost = None
     elif input_tokens is None or output_tokens is None:

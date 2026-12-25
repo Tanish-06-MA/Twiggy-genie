@@ -10,27 +10,30 @@ import {
   ShoppingBag,
   UserRound,
 } from 'lucide-react'
-import { ApiError, apiRequest } from '../lib/api.js'
+import { ApiError, apiRequest, streamAgentChat } from '../lib/api.js'
 import { CHAT_MESSAGES_KEY, CONVERSATION_KEY } from '../lib/session.js'
 
 const PREVIEW_CONFIRMATION_TEXT = 'Reply YES to place this exact order, or NO to discard this preview.'
 
 const TOOL_LABELS = {
-  search_restaurants: 'Restaurant search ran',
-  get_menu: 'Menu lookup ran',
-  add_to_cart: 'Cart add ran',
-  update_cart_item: 'Quantity update ran',
-  replace_cart_item: 'Dish replacement ran',
-  view_cart: 'Cart lookup ran',
-  preview_order: 'Order preview ran',
-  track_order: 'Order tracking ran',
-  cancel_order: 'Order cancellation ran',
+  search_restaurants: 'Searching restaurants',
+  get_menu: 'Looking up menu',
+  add_to_cart: 'Updating cart',
+  update_cart_item: 'Updating cart',
+  replace_cart_item: 'Updating cart',
+  view_cart: 'Checking cart',
+  preview_order: 'Preparing order preview',
+  track_order: 'Tracking order',
+  cancel_order: 'Cancelling order',
 }
 
 function initialMessages() {
   try {
     const saved = sessionStorage.getItem(CHAT_MESSAGES_KEY)
-    return saved ? JSON.parse(saved) : []
+    return saved ? JSON.parse(saved).map((message) => ({
+      ...message,
+      id: message.id ?? crypto.randomUUID(),
+    })) : []
   } catch {
     return []
   }
@@ -78,7 +81,7 @@ function PreviewActions({ onReply, disabled }) {
   )
 }
 
-function ChatMessage({ message, onReply, busy }) {
+function ChatMessage({ message, onReply, onRetry, busy }) {
   const isUser = message.role === 'user'
   const isPreview =
     !isUser && message.confirmable && message.text.includes(PREVIEW_CONFIRMATION_TEXT)
@@ -92,7 +95,17 @@ function ChatMessage({ message, onReply, busy }) {
             : 'rounded-bl-md border border-[#eee7e0] bg-white text-[#302a26] shadow-[0_3px_12px_rgba(56,39,25,0.035)]'
         }`}
       >
-        <p className="whitespace-pre-wrap">{message.text}</p>
+        {message.text ? <MessageContent text={message.text} /> : null}
+        {message.streaming && !message.text && <ThinkingIndicator />}
+        {message.tools?.length > 0 && (
+          <div aria-live="polite" className="mt-2 flex flex-wrap gap-1.5">
+            {message.tools.map((tool, index) => (
+              <span className="rounded-full bg-[#fcfaf7] px-2 py-1 text-[11px] text-[#756b64]" key={`${tool}-${index}`}>
+                {TOOL_LABELS[tool] ?? 'Working with Twiggy'}
+              </span>
+            ))}
+          </div>
+        )}
         {message.trace?.tool_names?.length > 0 && (
           <div aria-label="Tools used" className="mt-3 flex flex-wrap gap-1.5">
             {message.trace.tool_names.map((name, index) => (
@@ -107,9 +120,42 @@ function ChatMessage({ message, onReply, busy }) {
           </div>
         )}
         {isPreview && <PreviewActions disabled={busy} onReply={onReply} />}
+        {message.failed && message.clientRequestId && message.userMessageId && (
+          <button
+            className="mt-3 text-xs font-semibold text-[#9c321c] underline disabled:opacity-50"
+            disabled={busy}
+            onClick={() => onRetry(message)}
+            type="button"
+          >
+            Retry this message
+          </button>
+        )}
       </article>
     </div>
   )
+}
+
+function ThinkingIndicator() {
+  return <span aria-label="Twiggy Genie is thinking" className="inline-flex items-center gap-2 text-xs text-[#756b64]">
+    <span className="h-2 w-2 animate-pulse rounded-full bg-[#c4511e]" /> Thinking…
+  </span>
+}
+
+function MessageContent({ text }) {
+  const cleaned = text.replace(/\\([|*_#])/g, '$1')
+  return <div className="space-y-2 break-words text-sm leading-6">
+    {cleaned.split('\n').map((line, index) => {
+      const heading = line.match(/^#{1,3}\s+(.+)$/)
+      const bullet = line.match(/^\s*[-*]\s+(.+)$/)
+      const pieces = (value) => value.split(/(\*\*[^*]+\*\*)/g).map((part, partIndex) =>
+        part.startsWith('**') && part.endsWith('**')
+          ? <strong key={partIndex}>{part.slice(2, -2)}</strong>
+          : part)
+      if (heading) return <h3 className="font-semibold" key={index}>{pieces(heading[1])}</h3>
+      if (bullet) return <p className="pl-3 before:mr-2 before:content-['•']" key={index}>{pieces(bullet[1])}</p>
+      return line ? <p key={index}>{pieces(line)}</p> : <div className="h-1" key={index} />
+    })}
+  </div>
 }
 
 function CartItemRow({ item, disabled, onQuantityChange }) {
@@ -279,51 +325,98 @@ function ChatScreen({ profile, token, onSignOut }) {
     sessionStorage.setItem(CHAT_MESSAGES_KEY, JSON.stringify(nextMessages))
   }
 
+  function updateMessage(id, update) {
+    setMessages((current) => {
+      const next = current.map((item) => item.id === id ? update(item) : item)
+      sessionStorage.setItem(CHAT_MESSAGES_KEY, JSON.stringify(next))
+      return next
+    })
+  }
+
   function resetConversation() {
     setConversationId(null)
     sessionStorage.removeItem(CONVERSATION_KEY)
     storeMessages([])
   }
 
-  async function sendMessage(rawMessage) {
+  async function sendMessage(rawMessage, clientRequestId = crypto.randomUUID(), retryMessage = null) {
     const message = rawMessage.trim()
     if (!message || busy) return
     setBusy(true)
     setRequestError('')
-    const previousMessages = messages.map((item) => ({ ...item, confirmable: false }))
-
+    const userId = retryMessage?.userMessageId ?? crypto.randomUUID()
+    const assistantId = retryMessage?.id ?? crypto.randomUUID()
+    const nextMessages = retryMessage
+      ? messages.map((item) => item.id === assistantId
+        ? { ...item, text: '', tools: [], streaming: true, failed: false }
+        : item)
+      : [
+        ...messages.map((item) => ({ ...item, confirmable: false })),
+        { id: userId, role: 'user', text: message, createdAt: new Date().toISOString() },
+        {
+          id: assistantId,
+          role: 'assistant',
+          text: '',
+          tools: [],
+          streaming: true,
+          createdAt: new Date().toISOString(),
+          clientRequestId,
+          userMessageId: userId,
+        },
+      ]
+    storeMessages(nextMessages)
     try {
-      const result = await apiRequest('/api/agent/chat', {
-        method: 'POST',
+      await streamAgentChat({
         token,
         body: {
           message,
+          request_id: clientRequestId,
           ...(conversationId ? { conversation_id: conversationId } : {}),
         },
-      })
-      setConversationId(result.conversation_id)
-      sessionStorage.setItem(CONVERSATION_KEY, result.conversation_id)
-      const nextMessages = [
-        ...previousMessages,
-        { role: 'user', text: message },
-        {
-          role: 'assistant',
-          text: result.response,
-          trace: result.trace,
-          confirmable: result.response.includes(PREVIEW_CONFIRMATION_TEXT),
+        onEvent: (event) => {
+          if (event.type === 'started') {
+            if (event.conversation_id) {
+              setConversationId(event.conversation_id)
+              sessionStorage.setItem(CONVERSATION_KEY, event.conversation_id)
+            }
+          } else if (event.type === 'delta') {
+            updateMessage(assistantId, (item) => ({ ...item, text: item.text + event.text }))
+          } else if (event.type === 'tool_start') {
+            updateMessage(assistantId, (item) => ({ ...item, tools: [...item.tools, event.tool] }))
+          } else if (event.type === 'final') {
+            setConversationId(event.conversation_id)
+            sessionStorage.setItem(CONVERSATION_KEY, event.conversation_id)
+            updateMessage(assistantId, (item) => ({
+              ...item,
+              text: event.response,
+              trace: event.trace,
+              confirmable: event.response.includes(PREVIEW_CONFIRMATION_TEXT),
+              streaming: false,
+            }))
+          } else if (event.type === 'error') {
+            updateMessage(assistantId, (item) => ({
+              ...item,
+              text: item.text || event.message,
+              streaming: false,
+              failed: true,
+            }))
+            throw new ApiError(event.message, event.status)
+          }
         },
-      ]
-      storeMessages(nextMessages)
+      })
       setCartLoading(true)
       setCartError('')
       await refreshCart()
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
+        updateMessage(assistantId, (item) => ({ ...item, text: item.text || 'Session expired. Sign in again to continue; this visible conversation is preserved.', streaming: false, failed: true }))
         onSignOut('Your session expired. Please log in again.')
       } else if (error instanceof ApiError && error.status === 404 && conversationId) {
-        resetConversation()
-        setRequestError('This conversation is no longer available. Start a new conversation.')
+        updateMessage(assistantId, (item) => ({ ...item, text: 'This conversation cannot be restored after a server restart. Start a new conversation; your visible messages are kept on this device.', streaming: false, failed: true }))
+        setConversationId(null)
+        sessionStorage.removeItem(CONVERSATION_KEY)
       } else {
+        updateMessage(assistantId, (item) => ({ ...item, text: item.text || 'The stream stopped before a complete answer arrived. Check your cart or orders before retrying.', streaming: false, failed: true }))
         setRequestError(error.message)
       }
     } finally {
@@ -336,6 +429,11 @@ function ChatScreen({ profile, token, onSignOut }) {
     const message = draft
     setDraft('')
     sendMessage(message)
+  }
+
+  function retryMessage(message) {
+    const userMessage = messages.find((item) => item.id === message.userMessageId)
+    if (userMessage) sendMessage(userMessage.text, message.clientRequestId, message)
   }
 
   async function changeQuantity(item, quantity) {
@@ -440,7 +538,7 @@ function ChatScreen({ profile, token, onSignOut }) {
           <div aria-live="polite" className="min-h-0 flex-1 space-y-4 overflow-y-auto pb-5" ref={messageListRef}>
             {messages.length === 0 ? (
               <div className="flex h-full min-h-48 items-start justify-end pt-1">
-                <p className="max-w-[min(440px,88%)] rounded-2xl rounded-tr-md bg-[#fbe9df] px-4 py-3 text-sm leading-6 text-[#302a26]">
+                  <p className="max-w-[min(440px,88%)] rounded-2xl rounded-bl-md border border-[#eee7e0] bg-white px-4 py-3 text-sm leading-6 text-[#302a26]">
                   What would you like to eat today?
                 </p>
               </div>
@@ -448,17 +546,12 @@ function ChatScreen({ profile, token, onSignOut }) {
               messages.map((message, index) => (
                 <ChatMessage
                   busy={busy}
-                  key={`${message.role}-${index}`}
+                  key={message.id ?? `${message.role}-${index}`}
                   message={message}
                   onReply={sendMessage}
+                  onRetry={retryMessage}
                 />
               ))
-            )}
-            {busy && (
-              <div aria-label="Twiggy Genie is responding" className="flex items-center gap-2 text-xs text-[#756b64]">
-                <span className="h-2 w-2 animate-pulse rounded-full bg-[#c4511e]" />
-                Twiggy Genie is thinking…
-              </div>
             )}
           </div>
 

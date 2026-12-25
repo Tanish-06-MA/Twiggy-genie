@@ -9,6 +9,7 @@ const DIET_OPTIONS = [
   { label: 'Eggetarian', value: 'eggetarian' },
 ]
 const ALLERGEN_OPTIONS = ['Peanuts', 'Dairy', 'Gluten', 'Soy', 'Shellfish']
+const ACCOUNT_EMAIL_KEY = 'twiggy_account_email'
 
 function FormField({ label, htmlFor, children, error }) {
   return (
@@ -67,12 +68,13 @@ function App() {
     if (!token) return
 
     apiRequest('/api/auth/me', { token })
-      .then(setProfile)
+      .then((authenticatedProfile) => {
+        sessionStorage.setItem(ACCOUNT_EMAIL_KEY, authenticatedProfile.email)
+        setProfile(authenticatedProfile)
+      })
       .catch((requestError) => {
         if (requestError instanceof ApiError && requestError.status === 401) {
           sessionStorage.removeItem(TOKEN_KEY)
-          sessionStorage.removeItem(CONVERSATION_KEY)
-          sessionStorage.removeItem(CHAT_MESSAGES_KEY)
           setNotice('Your session expired. Please log in again.')
         } else {
           setError(requestError.message)
@@ -106,8 +108,12 @@ function App() {
       method: 'POST',
       body: { email, password },
     })
-    sessionStorage.removeItem(CONVERSATION_KEY)
-    sessionStorage.removeItem(CHAT_MESSAGES_KEY)
+    const priorEmail = sessionStorage.getItem(ACCOUNT_EMAIL_KEY)
+    if (!priorEmail || priorEmail.toLowerCase() !== email.toLowerCase()) {
+      sessionStorage.removeItem(CONVERSATION_KEY)
+      sessionStorage.removeItem(CHAT_MESSAGES_KEY)
+    }
+    sessionStorage.setItem(ACCOUNT_EMAIL_KEY, email)
     sessionStorage.setItem(TOKEN_KEY, result.access_token)
 
     try {
@@ -153,8 +159,6 @@ function App() {
 
   const signOut = useCallback((message = '') => {
     sessionStorage.removeItem(TOKEN_KEY)
-    sessionStorage.removeItem(CONVERSATION_KEY)
-    sessionStorage.removeItem(CHAT_MESSAGES_KEY)
     setProfile(null)
     setForm({ name: '', email: '', password: '', city: '', diet: '', allergens: [] })
     setMode('login')

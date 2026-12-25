@@ -4,10 +4,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Lock
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Callable, TypedDict
 from uuid import UUID
 
-from langchain_core.messages import AnyMessage
+from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage
 from langgraph.graph.message import add_messages
 
 
@@ -78,3 +78,67 @@ class InMemoryConversationStore:
 
 
 conversation_store = InMemoryConversationStore()
+
+
+MAX_AGENT_REQUEST_BYTES = 18_000
+
+
+class RequestPayloadBudgetError(ValueError):
+    def __init__(self, estimated_bytes: int, max_bytes: int):
+        self.estimated_bytes = estimated_bytes
+        self.max_bytes = max_bytes
+        super().__init__("The current agent turn exceeds the safe request budget.")
+
+
+def fit_messages_to_payload_budget(
+    messages: list[AnyMessage],
+    payload_size: Callable[[list[AnyMessage]], int],
+    *,
+    max_bytes: int = MAX_AGENT_REQUEST_BYTES,
+    allow_latest_overflow: bool = False,
+) -> tuple[list[AnyMessage], dict[str, int]]:
+    """Drop oldest complete turns until the complete serialized request fits.
+
+    Tool-call messages and their ToolMessage results stay together because a
+    whole user turn is removed at a time. The system prompt and newest turn are
+    always retained. Confirmation authority is stored separately from messages.
+    """
+    system = [message for message in messages if isinstance(message, SystemMessage)][:1]
+    turns: list[list[AnyMessage]] = []
+    for message in messages:
+        if isinstance(message, SystemMessage):
+            continue
+        if isinstance(message, HumanMessage) or not turns:
+            turns.append([message])
+        else:
+            turns[-1].append(message)
+
+    kept_reversed: list[list[AnyMessage]] = []
+    measured_bytes = payload_size(system)
+    if not turns and measured_bytes > max_bytes and not allow_latest_overflow:
+        raise RequestPayloadBudgetError(measured_bytes, max_bytes)
+    for turn in reversed(turns):
+        candidate_turns = [turn, *reversed(kept_reversed)]
+        candidate = [*system, *(message for group in candidate_turns for message in group)]
+        candidate_bytes = payload_size(candidate)
+        if candidate_bytes <= max_bytes:
+            kept_reversed.append(turn)
+            measured_bytes = candidate_bytes
+            continue
+        if not kept_reversed and allow_latest_overflow:
+            kept_reversed.append(turn)
+            measured_bytes = candidate_bytes
+        elif not kept_reversed:
+            raise RequestPayloadBudgetError(candidate_bytes, max_bytes)
+        break
+
+    result = [
+        *system,
+        *(message for group in reversed(kept_reversed) for message in group),
+    ]
+    dropped_turns = len(turns) - len(kept_reversed)
+    return result, {
+        "message_count": len(result),
+        "estimated_request_bytes": measured_bytes,
+        "dropped_turns": dropped_turns,
+    }

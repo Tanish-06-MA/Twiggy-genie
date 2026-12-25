@@ -1,11 +1,17 @@
 
+from __future__ import annotations
+
 from datetime import datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from sqlalchemy import String, DateTime, JSON, Boolean, Numeric, text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.app.database import Base
+
+if TYPE_CHECKING:
+    from backend.app.models.agent_conversation import AgentConversation
 
 
 class User(Base):
@@ -40,4 +46,11 @@ class User(Base):
         DateTime,
         default=datetime.utcnow,
         nullable=False
+    )
+
+    agent_conversations: Mapped[list[AgentConversation]] = relationship(
+        "AgentConversation",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )

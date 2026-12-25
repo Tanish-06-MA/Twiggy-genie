@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
@@ -7,10 +8,10 @@ from uuid import UUID, uuid4
 
 import pytest
 import httpx
-from groq import RateLimitError
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -19,16 +20,28 @@ from sqlalchemy.pool import StaticPool
 from backend.app.agent import mcp_client
 from backend.app.agent import graph as agent_graph
 from backend.app.agent.mcp_client import PreviewReceipt
-from backend.app.agent.state import conversation_store
+from backend.app.agent.state import (
+    MAX_AGENT_REQUEST_BYTES,
+    RequestPayloadBudgetError,
+    fit_messages_to_payload_budget,
+)
+from backend.app.agent.router import (
+    AgentChatRequest,
+    _chat_impl,
+    _safe_openrouter_429_diagnostics,
+    get_conversation_persistence,
+)
 from backend.app.agent.trace import build_agent_trace
 from backend.app.auth.security import create_access_token
 from backend.app.database import Base, get_db
 from backend.app.main import app
-from backend.app.models import User
+from backend.app.models import OrderConfirmation, User
 from backend.app.models import Dish, Restaurant
 from backend.app.services.cart_service import add_item
 from backend.app.services.order_preview import create_order_preview
 from backend.app.services.order_placement import place_order
+from backend.app.services.agent_conversation_persistence import AgentConversationPersistenceService
+from backend.app.services.agent_conversation_context import ConversationContextBuilder
 
 
 @pytest.fixture
@@ -90,12 +103,14 @@ def agent_api(monkeypatch):
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_conversation_persistence] = lambda: AgentConversationPersistenceService(sessions)
     try:
         # Avoid restarting the singleton MCP lifespan manager; MCP integration is
         # exercised separately through the SDK client fake below.
         yield TestClient(app, base_url="http://localhost"), create_access_token(101), create_access_token(102), sessions
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_conversation_persistence, None)
         Base.metadata.drop_all(engine)
         engine.dispose()
 
@@ -104,6 +119,173 @@ def test_agent_route_requires_authentication(agent_api):
     client, _, _, _ = agent_api
     response = client.post("/api/agent/chat", json={"message": "Find dinner"})
     assert response.status_code == 401
+
+
+def test_payload_budget_keeps_system_and_latest_complete_turn():
+    messages = [
+        SystemMessage(content="policy"),
+        HumanMessage(content="old request"),
+        AIMessage(content="old answer"),
+        HumanMessage(content="latest request"),
+        AIMessage(content="latest tool result and answer"),
+    ]
+
+    kept, diagnostics = fit_messages_to_payload_budget(
+        messages,
+        lambda candidate: sum(len(str(message.content).encode()) for message in candidate),
+        max_bytes=60,
+    )
+
+    assert kept[0].content == "policy"
+    assert [message.content for message in kept[1:]] == [
+        "latest request", "latest tool result and answer"
+    ]
+    assert diagnostics["dropped_turns"] == 1
+    assert diagnostics["estimated_request_bytes"] <= 60
+
+
+def test_openrouter_payload_budget_counts_sdk_messages_and_tool_schemas_and_trims_full_turns():
+    model = ChatOpenAI(model="openrouter/free", api_key="test", base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
+    tool_names = [
+        "search_restaurants", "get_menu", "add_to_cart", "preview_order",
+        "view_cart", "update_cart_item", "replace_cart_item", "track_order", "cancel_order",
+    ]
+    tools = [
+        {
+            "name": name,
+            "description": "schema description " * 12,
+            "parameters": {"type": "object", "properties": {"value": {"type": "string"}}},
+        }
+        for name in tool_names
+    ]
+    bound = model.bind_tools(tools)
+    messages = [SystemMessage(content="policy")]
+    for turn, label in enumerate(("search", "menu", "cart", "preview"), start=1):
+        call_id = f"call-{turn}"
+        messages.extend([
+            HumanMessage(content=f"{label} request"),
+            AIMessage(content="", tool_calls=[{
+                "name": tool_names[turn - 1], "args": {"value": label},
+                "id": call_id, "type": "tool_call",
+            }]),
+            ToolMessage(content=f"{label} result " + ("x" * 5000), tool_call_id=call_id, name=tool_names[turn - 1]),
+            AIMessage(content=f"{label} complete"),
+        ])
+
+    payload_size = lambda candidate: agent_graph._openai_compatible_request_payload_bytes(model, bound, candidate)
+    initial_size = payload_size(messages)
+    kept, diagnostics = fit_messages_to_payload_budget(messages, payload_size)
+
+    assert initial_size > MAX_AGENT_REQUEST_BYTES
+    assert diagnostics["estimated_request_bytes"] <= MAX_AGENT_REQUEST_BYTES
+    assert diagnostics["dropped_turns"] >= 2
+    assert kept[0].content == "policy"
+    assert any(message.content == "preview request" for message in kept)
+    assert any(message.tool_call_id == "call-4" for message in kept if isinstance(message, ToolMessage))
+    assert not any(message.tool_call_id == "call-1" for message in kept if isinstance(message, ToolMessage))
+    call_ids = {
+        call["id"]
+        for message in kept if isinstance(message, AIMessage)
+        for call in message.tool_calls
+    }
+    result_ids = {message.tool_call_id for message in kept if isinstance(message, ToolMessage)}
+    assert call_ids == result_ids
+
+
+def test_oversized_tool_schema_is_rejected_before_model_request():
+    model = ChatOpenAI(model="openrouter/free", api_key="test", base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
+    bound = model.bind_tools([{
+        "name": "oversized_tool",
+        "description": "x" * MAX_AGENT_REQUEST_BYTES,
+        "parameters": {"type": "object", "properties": {}},
+    }])
+    messages = [SystemMessage(content="policy"), HumanMessage(content="Hello")]
+    payload_size = lambda candidate: agent_graph._openai_compatible_request_payload_bytes(model, bound, candidate)
+
+    with pytest.raises(RequestPayloadBudgetError) as error:
+        fit_messages_to_payload_budget(messages, payload_size)
+
+    assert error.value.estimated_bytes > MAX_AGENT_REQUEST_BYTES
+
+
+def test_oversized_system_prompt_is_rejected_before_model_request():
+    model = ChatOpenAI(model="openrouter/free", api_key="test", base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
+    bound = model.bind_tools([])
+    messages = [
+        SystemMessage(content="x" * MAX_AGENT_REQUEST_BYTES),
+        HumanMessage(content="Hello"),
+    ]
+
+    with pytest.raises(RequestPayloadBudgetError):
+        fit_messages_to_payload_budget(
+            messages,
+            lambda candidate: agent_graph._openai_compatible_request_payload_bytes(model, bound, candidate),
+        )
+
+
+def test_agent_stream_emits_incremental_safe_events(agent_api, monkeypatch):
+    client, user_token, _, _ = agent_api
+    callback_modes = []
+
+    async def fake_turn(messages, bearer_token, *, on_event=None):
+        callback_modes.append(on_event is not None)
+        if on_event is not None:
+            await on_event({"type": "tool_start", "tool": "get_menu"})
+            await on_event({"type": "delta", "text": "Menu is ready."})
+        answer = AIMessage(content="Menu is ready.")
+        return agent_graph.AgentRun(
+            messages=[*messages, answer],
+            trace=build_agent_trace([answer], 10),
+        )
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fake_turn)
+    json_request_id = str(uuid4())
+    json_response = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {user_token}"},
+        json={"message": "Hello", "request_id": json_request_id},
+    )
+    stream_request_id = str(uuid4())
+    response = client.post(
+        "/api/agent/chat/stream",
+        headers={"authorization": f"Bearer {user_token}"},
+        json={"message": "Hello", "request_id": stream_request_id},
+    )
+
+    assert json_response.status_code == 200
+    assert response.status_code == 200
+    assert callback_modes == [False, True]
+    assert '"type": "started"' in response.text
+    assert '"type": "tool_start"' in response.text
+    assert '"type": "delta"' in response.text
+    assert '"type": "final"' in response.text
+    assert "Menu is ready." in response.text
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    started = next(event for event in events if event["type"] == "started")
+    final = next(event for event in events if event["type"] == "final")
+    assert started["conversation_id"] == final["conversation_id"]
+    assert started["request_id"] == stream_request_id == final["request_id"]
+    assert json_response.json()["request_id"] == json_request_id
+
+
+def test_agent_returns_clear_413_for_provider_payload_rejection(agent_api, monkeypatch):
+    client, user_token, _, _ = agent_api
+
+    class ProviderTooLarge(Exception):
+        status_code = 413
+
+    async def reject_turn(messages, bearer_token):
+        raise ProviderTooLarge("provider detail omitted")
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", reject_turn)
+    response = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {user_token}"},
+        json={"message": "Hello"},
+    )
+
+    assert response.status_code == 413
+    assert "conversation is still too large" in response.json()["detail"]
 
 
 def test_agent_route_reuses_authenticated_user_and_returns_conversation(agent_api, monkeypatch):
@@ -131,6 +313,7 @@ def test_agent_route_reuses_authenticated_user_and_returns_conversation(agent_ap
     assert body["conversation_id"]
     assert body["trace"]["request_latency_ms"] >= 0
     assert captured["bearer_token"] == user_token
+    assert response.json()["request_id"]
 
 
 def test_agent_rejects_another_users_conversation(agent_api, monkeypatch):
@@ -197,8 +380,149 @@ def test_agent_keeps_multi_turn_context_for_clarification(agent_api, monkeypatch
     assert [message.content for message in seen_turns[1][-3:]] == [
         "Make it 2", "Which cart item should I change?", "Masala Dosa"
     ]
+    profile_prompt = seen_turns[0][0].content
+    assert 'Saved city: "Bengaluru"' in profile_prompt
+    assert 'Saved diet: "veg"' in profile_prompt
+    assert "Interpret 'my city'" in profile_prompt
+    assert "do not ask the user to repeat" in profile_prompt
+    assert "individual allergen list is not included" in profile_prompt
+    assert "never rely on this prompt or model judgment for dietary or commerce enforcement" in profile_prompt
     assert "Ask one concise clarification only" in agent_graph.AGENT_SYSTEM_PROMPT
     assert "never invent a restaurant, dish, quantity, or user preference" in agent_graph.AGENT_SYSTEM_PROMPT
+
+
+def test_persisted_history_is_used_for_later_turn_after_service_recreation(agent_api, monkeypatch):
+    client, token, _, sessions = agent_api
+    seen = []
+
+    async def fake_turn(messages, bearer_token):
+        seen.append(list(messages))
+        answer = AIMessage(content=f"Answer {len(seen)}")
+        return agent_graph.AgentRun(messages=[*messages, answer], trace=build_agent_trace([answer], 1))
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fake_turn)
+    first = client.post(
+        "/api/agent/chat", headers={"authorization": f"Bearer {token}"},
+        json={"message": "Remember I prefer mild food"},
+    ).json()
+
+    # Replace the dependency with a newly-created service, like a fresh process request.
+    app.dependency_overrides[get_conversation_persistence] = lambda: AgentConversationPersistenceService(sessions)
+    second = client.post(
+        "/api/agent/chat", headers={"authorization": f"Bearer {token}"},
+        json={"message": "What did I say?", "conversation_id": first["conversation_id"]},
+    )
+
+    assert second.status_code == 200
+    assert [message.content for message in seen[1][-3:]] == [
+        "Remember I prefer mild food", "Answer 1", "What did I say?"
+    ]
+
+
+def test_duplicate_request_id_is_not_executed_twice(agent_api, monkeypatch):
+    client, token, _, sessions = agent_api
+    calls = []
+
+    async def fake_turn(messages, bearer_token):
+        calls.append(1)
+        answer = AIMessage(content="Completed once")
+        return agent_graph.AgentRun(messages=[*messages, answer], trace=build_agent_trace([answer], 1))
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fake_turn)
+    request_id = str(uuid4())
+    body = {"message": "Find dinner", "request_id": request_id}
+    first = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json=body)
+    replay = client.post(
+        "/api/agent/chat", headers={"authorization": f"Bearer {token}"},
+        json={**body, "conversation_id": first.json()["conversation_id"]},
+    )
+
+    assert first.status_code == 200
+    assert replay.status_code == 409
+    assert len(calls) == 1
+    history = AgentConversationPersistenceService(sessions).get_history(UUID(first.json()["conversation_id"]), 101)
+    assert len([turn for turn in history.turns if turn.client_request_id == UUID(request_id)]) == 1
+
+
+def test_distinct_concurrent_turn_is_rejected_while_one_is_running(agent_api, monkeypatch):
+    client, token, _, sessions = agent_api
+    persistence = AgentConversationPersistenceService(sessions)
+    conversation = persistence.create_conversation(101)
+    persistence.start_turn(conversation.id, 101, uuid4())
+    calls = []
+
+    async def fake_turn(*args, **kwargs):
+        calls.append(1)
+        return None
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fake_turn)
+    response = client.post(
+        "/api/agent/chat", headers={"authorization": f"Bearer {token}"},
+        json={"message": "Continue", "conversation_id": str(conversation.id), "request_id": str(uuid4())},
+    )
+    assert response.status_code == 409
+    assert calls == []
+
+
+def test_failed_turn_is_marked_with_safe_code_and_keeps_user_message(agent_api, monkeypatch):
+    client, token, _, sessions = agent_api
+
+    async def fail_turn(messages, bearer_token):
+        raise RuntimeError("private message contents and credentials must not be stored")
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fail_turn)
+    request_id = uuid4()
+    response = client.post(
+        "/api/agent/chat", headers={"authorization": f"Bearer {token}"},
+        json={"message": "Keep this user message", "request_id": str(request_id)},
+    )
+    assert response.status_code == 502
+    conversation_id = UUID(response.headers.get("x-conversation-id", str(uuid4())))
+
+    # Failed requests do not expose newly-created conversation IDs in JSON errors;
+    # find the owned conversation and inspect its durable status and safe metadata.
+    with sessions() as db:
+        from backend.app.models.agent_conversation import AgentConversation
+        row = db.query(AgentConversation).filter_by(user_id=101).one()
+        conversation_id = row.id
+    history = AgentConversationPersistenceService(sessions).get_history(conversation_id, 101)
+    turn = next(item for item in history.turns if item.client_request_id == request_id)
+    assert turn.status == "failed"
+    assert turn.error_code == "HTTP_502"
+    assert "private message contents" not in (turn.error_code or "")
+    assert any(message.role == "user" and message.payload["data"]["content"] == "Keep this user message" for message in history.messages)
+
+
+def test_stream_disconnect_marks_claimed_turn_failed(agent_api):
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    _, token, _, sessions = agent_api
+    persistence = AgentConversationPersistenceService(sessions)
+    with sessions() as db:
+        user = db.get(User, 101)
+    payload = AgentChatRequest(message="Disconnect", request_id=uuid4())
+
+    async def disconnected(_event):
+        raise asyncio.CancelledError
+
+    async def execute():
+        await _chat_impl(
+            payload,
+            user,
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
+            persistence,
+            ConversationContextBuilder(persistence),
+            on_event=disconnected,
+        )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(execute())
+    with sessions() as db:
+        from backend.app.models.agent_conversation import AgentConversation
+        conversation_id = db.query(AgentConversation).filter_by(user_id=101).one().id
+    history = persistence.get_history(conversation_id, 101)
+    assert history.turns[0].status == "failed"
+    assert history.turns[0].error_code == "CLIENT_DISCONNECTED"
 
 
 def test_agent_request_does_not_accept_user_id(agent_api):
@@ -223,8 +547,21 @@ def _preview_receipt(expiry=None):
     )
 
 
-def _install_preview_turn(monkeypatch, receipt=None):
+def _install_preview_turn(monkeypatch, receipt=None, sessions=None):
     receipt = receipt or _preview_receipt()
+    if sessions is not None:
+        with sessions.begin() as db:
+            if db.query(OrderConfirmation).filter_by(confirmation_id=receipt.confirmation_id).first() is None:
+                db.add(OrderConfirmation(
+                    confirmation_id=receipt.confirmation_id,
+                    user_id=101,
+                    cart_id=None,
+                    restaurant_id="R101",
+                    subtotal=Decimal("100"),
+                    cart_fingerprint="f" * 64,
+                    created_at=datetime.now(timezone.utc),
+                    expires_at=receipt.expires_at,
+                ))
 
     async def fake_turn(messages, bearer_token):
         answer = AIMessage(content="Preview prepared.")
@@ -247,7 +584,7 @@ def test_yes_after_preview_places_once_through_backend_confirmation_service(agen
         expires_at=real_preview["expires_at"].replace(tzinfo=timezone.utc),
         summary={key: value for key, value in real_preview.items() if key != "confirmation_id"},
     )
-    _install_preview_turn(monkeypatch, receipt)
+    _install_preview_turn(monkeypatch, receipt, sessions)
     placed = []
 
     async def real_backend_place(forwarded_token, confirmation_id):
@@ -262,6 +599,10 @@ def test_yes_after_preview_places_once_through_backend_confirmation_service(agen
         "/api/agent/chat", headers={"authorization": f"Bearer {user_token}"}, json={"message": "Order idli",}
     ).json()
     assert receipt.confirmation_id not in preview_response["response"]
+    # The pending authorization survives replacing the request-scoped service instance.
+    assert AgentConversationPersistenceService(sessions).get_pending_confirmation(
+        UUID(preview_response["conversation_id"]), 101
+    ) is not None
     confirmation_response = client.post(
         "/api/agent/chat",
         headers={"authorization": f"Bearer {user_token}"},
@@ -290,29 +631,29 @@ def test_yes_without_pending_preview_does_not_place(agent_api, monkeypatch):
 
 
 def test_no_clears_pending_confirmation(agent_api, monkeypatch):
-    client, token, _, _ = agent_api
-    _install_preview_turn(monkeypatch)
+    client, token, _, sessions = agent_api
+    _install_preview_turn(monkeypatch, sessions=sessions)
     preview = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "Prepare order"}).json()
     response = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "NO", "conversation_id": preview["conversation_id"]})
     assert "cancelled" in response.json()["response"].lower()
-    assert conversation_store.read(UUID(preview["conversation_id"]), 101)["pending_confirmation"] is None
+    assert AgentConversationPersistenceService(sessions).get_pending_confirmation(UUID(preview["conversation_id"]), 101) is None
 
 
 def test_ambiguous_confirmation_does_not_place_and_clears_pending(agent_api, monkeypatch):
-    client, token, _, _ = agent_api
-    _install_preview_turn(monkeypatch)
+    client, token, _, sessions = agent_api
+    _install_preview_turn(monkeypatch, sessions=sessions)
     async def fail_if_called(*_):
         raise AssertionError("ambiguous response must not place")
     monkeypatch.setattr("backend.app.agent.router.place_order_with_confirmation", fail_if_called)
     preview = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "Prepare order"}).json()
     response = client.post("/api/agent/chat", headers={"authorization": f"Bearer {token}"}, json={"message": "sounds good", "conversation_id": preview["conversation_id"]})
     assert "not a clear confirmation" in response.json()["response"].lower()
-    assert conversation_store.read(UUID(preview["conversation_id"]), 101)["pending_confirmation"] is None
+    assert AgentConversationPersistenceService(sessions).get_pending_confirmation(UUID(preview["conversation_id"]), 101) is None
 
 
 def test_expired_confirmation_is_rejected(agent_api, monkeypatch):
-    client, token, _, _ = agent_api
-    _install_preview_turn(monkeypatch, _preview_receipt(datetime.now(timezone.utc) - timedelta(seconds=1)))
+    client, token, _, sessions = agent_api
+    _install_preview_turn(monkeypatch, _preview_receipt(datetime.now(timezone.utc) - timedelta(seconds=1)), sessions)
     async def fail_if_called(*_):
         raise AssertionError("expired preview must not place")
     monkeypatch.setattr("backend.app.agent.router.place_order_with_confirmation", fail_if_called)
@@ -322,8 +663,8 @@ def test_expired_confirmation_is_rejected(agent_api, monkeypatch):
 
 
 def test_cross_thread_and_cross_user_yes_cannot_use_pending_confirmation(agent_api, monkeypatch):
-    client, user_one, user_two, _ = agent_api
-    _install_preview_turn(monkeypatch)
+    client, user_one, user_two, sessions = agent_api
+    _install_preview_turn(monkeypatch, sessions=sessions)
     calls = []
     async def fake_place(token, confirmation_id):
         calls.append((token, confirmation_id))
@@ -474,19 +815,17 @@ def test_missing_required_restaurant_search_returns_safe_error(agent_api, monkey
 
 
 @pytest.mark.parametrize("retry_after", ["23", None])
-def test_groq_rate_limit_returns_safe_429_and_only_forwards_retry_after(
+def test_openrouter_rate_limit_returns_safe_429_and_only_forwards_retry_after(
     agent_api, monkeypatch, retry_after
 ):
     client, token, _, _ = agent_api
     headers = {"retry-after": retry_after} if retry_after is not None else {}
-    upstream_response = httpx.Response(
-        429,
-        headers=headers,
-        request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
-    )
-    rate_limit = RateLimitError(
-        "provider details and request metadata", response=upstream_response, body=None
-    )
+
+    class ProviderRateLimitError(Exception):
+        status_code = 429
+        response = SimpleNamespace(headers=headers)
+
+    rate_limit = ProviderRateLimitError("provider details and request metadata")
 
     async def rate_limited_turn(*_):
         raise rate_limit
@@ -505,6 +844,98 @@ def test_groq_rate_limit_returns_safe_429_and_only_forwards_retry_after(
     )
     assert response.headers.get("retry-after") == retry_after
     assert "provider details" not in response.text
+
+
+def test_openrouter_429_diagnostics_extract_only_approved_metadata():
+    error = SimpleNamespace(
+        body={
+            "error": {
+                "code": 429,
+                "message": "must never be logged with prompt or credential contents",
+                "metadata": {
+                    "limit_source": "upstream_provider_shared_pool",
+                    "provider_code": "RESOURCE_EXHAUSTED",
+                    "error_type": "rate_limit_exceeded",
+                    "prompt": "private prompt marker",
+                },
+            }
+        },
+        request_id="req-safe-123",
+        response=SimpleNamespace(
+            headers={
+                "Retry-After": "12",
+                "X-RateLimit-Limit-Requests": "20",
+                "X-RateLimit-Remaining-Requests": "0",
+                "Authorization": "Bearer private-token-marker",
+                "X-Unapproved-Debug": "private-debug-marker",
+            }
+        ),
+    )
+
+    diagnostics = _safe_openrouter_429_diagnostics(error)
+
+    assert diagnostics == {
+        "limit_source": "upstream_provider_shared_pool",
+        "provider_error_code": "RESOURCE_EXHAUSTED",
+        "provider_error_type": "rate_limit_exceeded",
+        "retry_after": "12",
+        "rate_limit_headers": {
+            "x-ratelimit-limit-requests": "20",
+            "x-ratelimit-remaining-requests": "0",
+        },
+        "provider_request_id": "req-safe-123",
+    }
+    serialized = json.dumps(diagnostics)
+    assert "private prompt marker" not in serialized
+    assert "private-token-marker" not in serialized
+    assert "private-debug-marker" not in serialized
+    assert "must never be logged" not in serialized
+
+
+def test_openrouter_429_diagnostics_handles_missing_metadata_and_headers():
+    diagnostics = _safe_openrouter_429_diagnostics(Exception("details must not be read"))
+
+    assert diagnostics == {
+        "limit_source": None,
+        "provider_error_code": None,
+        "provider_error_type": None,
+        "retry_after": None,
+        "rate_limit_headers": {},
+        "provider_request_id": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider_status", "expected_status", "expected_hint"),
+    [
+        (401, 503, "OPENROUTER_API_KEY"),
+        (403, 503, "OPENROUTER_API_KEY"),
+        (400, 503, "OPENROUTER_MODEL"),
+        (404, 503, "OPENROUTER_MODEL"),
+        (502, 503, "temporarily unavailable"),
+    ],
+)
+def test_openrouter_provider_errors_are_safe_and_actionable(
+    agent_api, monkeypatch, provider_status, expected_status, expected_hint
+):
+    client, token, _, _ = agent_api
+
+    class ProviderError(Exception):
+        status_code = provider_status
+
+    async def fail_provider(*_args, **_kwargs):
+        raise ProviderError("sensitive provider body and authorization detail")
+
+    monkeypatch.setattr("backend.app.agent.router.run_agent_turn", fail_provider)
+    response = client.post(
+        "/api/agent/chat",
+        headers={"authorization": f"Bearer {token}"},
+        json={"message": "Find dinner"},
+    )
+    assert response.status_code == expected_status
+    assert expected_hint in response.json()["detail"]
+    assert "sensitive provider body" not in response.text
+    assert "authorization detail" not in response.text
 
 
 def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
@@ -700,7 +1131,10 @@ def test_mcp_bridge_keeps_diagnostics_out_of_model_tool_result(monkeypatch):
             return SimpleNamespace(
                 is_error=False,
                 structured_content={
-                    "results": [{"id": "R1", "name": "Cafe", "is_open": False}],
+                    "results": [{
+                        "id": "R1", "name": "Cafe", "is_open": False,
+                        "open_hours": "10:00-23:00",
+                    }],
                     "page": 1,
                     "page_size": 20,
                     "total": 1,
@@ -721,6 +1155,7 @@ def test_mcp_bridge_keeps_diagnostics_out_of_model_tool_result(monkeypatch):
     model_result = asyncio.run(call_search())
 
     assert "diagnostics" not in model_result
+    assert model_result["results"][0]["open_hours"] == "10:00-23:00"
     assert captured["diagnostics"] == [diagnostic]
     assert captured["arguments"] == [{"city": "Bengaluru"}]
 
@@ -830,6 +1265,10 @@ def test_agent_forces_explicit_search_and_grounds_response(monkeypatch, availabi
         ("Find closed vegetarian restaurants", True),
         ("Show restaurants in Bengaluru", True),
         ("Search for open restaurants in Bengaluru", True),
+        ("Are there closed restaurants in Bengaluru?", True),
+        ("When does Saffron Tiffin open?", True),
+        ("Is Chaat Hub open now?", True),
+        ("What time is it?", False),
         ("Hello there", False),
         ("Make it 2", False),
         ("Add one more", False),
@@ -857,6 +1296,17 @@ def test_old_search_turn_does_not_force_unrelated_latest_turn():
     assert agent_graph.requires_restaurant_search(messages) is False
 
 
+def test_search_for_specific_cart_action_does_not_force_restaurant_list():
+    messages = [HumanMessage(content="Add idli sambart to my cart from Chaat Hub")]
+
+    assert agent_graph.requires_restaurant_listing(messages) is False
+
+
+def test_hours_questions_use_live_restaurant_search_in_latest_turn():
+    assert "open_hours scheduled daily local-time range" in agent_graph.AGENT_SYSTEM_PROMPT
+    assert "is_open, the current status" in agent_graph.AGENT_SYSTEM_PROMPT
+
+
 def test_run_agent_turn_keeps_normal_binding_for_non_search_latest_turn(monkeypatch):
     captured = {}
 
@@ -867,7 +1317,7 @@ def test_run_agent_turn_keeps_normal_binding_for_non_search_latest_turn(monkeypa
         async def ainvoke(self, state):
             return {"messages": [*state["messages"], AIMessage(content="Updated the cart quantity.")]}
 
-    def fake_build_graph(tools, *, require_restaurant_search=False):
+    def fake_build_graph(tools, *, require_restaurant_search=False, request_context_filter=None):
         captured["required"] = require_restaurant_search
         return FinishedGraph()
 
@@ -960,6 +1410,7 @@ def test_trace_reports_restaurant_search_arguments_and_status_counts():
         "user_allergen_count": 2,
         "filter_counts": diagnostic_payload["filter_counts"],
         "returned_total": 7,
+        "result_restaurant_names": ["Closed Cafe", "Open Cafe"],
         "open_result_count": 1,
         "closed_result_count": 1,
     }
@@ -969,12 +1420,14 @@ def test_trace_reports_restaurant_search_arguments_and_status_counts():
     assert "user_id" not in serialized
 
 
-def test_groq_model_uses_environment_configuration_and_supports_tool_binding(monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "groq-test-key-not-a-real-secret")
-    monkeypatch.setenv("TWIGGY_AGENT_MODEL", "configured-tool-model")
+def test_openrouter_model_uses_environment_configuration_and_supports_tool_binding(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "unit-test-key")
+    monkeypatch.setenv("OPENROUTER_MODEL", "openrouter/free")
     model = agent_graph._configured_model()
-    assert model.model_name == "configured-tool-model"
-    assert model.groq_api_key.get_secret_value() == "groq-test-key-not-a-real-secret"
+    assert model.model_name == "openrouter/free"
+    assert model.openai_api_base == agent_graph.OPENROUTER_BASE_URL
+    assert model.streaming is True
+    assert str(model.openai_api_key) != "unit-test-key"
     tool = StructuredTool.from_function(
         name="smoke_tool",
         description="A local tool binding check.",
@@ -984,10 +1437,89 @@ def test_groq_model_uses_environment_configuration_and_supports_tool_binding(mon
     assert model.bind_tools([tool], tool_choice="smoke_tool") is not None
 
 
-def test_groq_model_reports_missing_environment_configuration(monkeypatch):
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
-    monkeypatch.delenv("TWIGGY_AGENT_MODEL", raising=False)
-    with pytest.raises(agent_graph.AgentConfigurationError, match="GROQ_API_KEY.*TWIGGY_AGENT_MODEL"):
+def test_openrouter_model_defaults_to_configured_free_model(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "unit-test-key")
+    monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+    model = agent_graph._configured_model()
+    assert model.model_name == "google/gemma-4-31b-it:free"
+
+
+def test_openrouter_compatible_stream_parses_tool_calls_with_openrouter_free():
+    captured = {}
+
+    def respond(request):
+        captured["path"] = request.url.path
+        captured["payload"] = json.loads(request.content)
+        event = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "openrouter/free",
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call-stream-1",
+                    "type": "function",
+                    "function": {"name": "smoke_tool", "arguments": '{"marker":"stream-ok"}'},
+                }]},
+                "finish_reason": None,
+            }],
+        }
+        finish = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "openrouter/free",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        }
+        content = (
+            f"data: {json.dumps(event)}\n\n"
+            f"data: {json.dumps(finish)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=content,
+            request=request,
+        )
+
+    async def exercise():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        try:
+            model = ChatOpenAI(
+                model="openrouter/free",
+                api_key="unit-test-key",
+                base_url=agent_graph.OPENROUTER_BASE_URL,
+                streaming=True,
+                stream_usage=False,
+                http_async_client=client,
+            )
+            tool = StructuredTool.from_function(
+                name="smoke_tool",
+                description="A local streaming test tool.",
+                func=lambda marker: marker,
+            )
+            result = await model.bind_tools([tool], tool_choice="required").ainvoke(
+                "Call smoke_tool with marker stream-ok."
+            )
+            return result
+        finally:
+            await client.aclose()
+
+    response = asyncio.run(exercise())
+    assert captured["path"] == "/api/v1/chat/completions"
+    assert captured["payload"]["model"] == "openrouter/free"
+    assert captured["payload"]["stream"] is True
+    assert captured["payload"]["tools"][0]["function"]["name"] == "smoke_tool"
+    assert response.tool_calls == [{"name": "smoke_tool", "args": {"marker": "stream-ok"}, "id": "call-stream-1", "type": "tool_call"}]
+
+
+def test_openrouter_model_reports_missing_api_key(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+    with pytest.raises(agent_graph.AgentConfigurationError, match="OPENROUTER_API_KEY"):
         agent_graph._configured_model()
 
 
@@ -999,7 +1531,7 @@ def test_trace_aggregates_actual_usage_and_separates_configured_cost(monkeypatch
             content="",
             tool_calls=[{"name": "view_cart", "args": {}, "id": "call-1"}],
             usage_metadata={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
-            response_metadata={"model_name": "groq-test-model"},
+            response_metadata={"model_name": "openrouter-test-model"},
         ),
         ToolMessage(content="cart result", name="view_cart", tool_call_id="call-1"),
         AIMessage(
@@ -1057,21 +1589,34 @@ def test_trace_rejects_invalid_pricing_configuration(monkeypatch):
     assert trace.cost_estimate_status == "pricing_invalid"
 
 
-def test_live_groq_model_can_call_a_tool_when_smoke_test_is_enabled():
-    if os.getenv("TWIGGY_RUN_GROQ_SMOKE") != "1":
-        pytest.skip("Set TWIGGY_RUN_GROQ_SMOKE=1 to call the configured Groq model.")
+def test_live_openrouter_free_streams_tool_call_when_smoke_test_is_enabled(monkeypatch):
+    if os.getenv("TWIGGY_RUN_OPENROUTER_SMOKE") != "1":
+        pytest.skip("Set TWIGGY_RUN_OPENROUTER_SMOKE=1 to test OpenRouter live.")
+    if not os.getenv("OPENROUTER_API_KEY"):
+        pytest.fail("OPENROUTER_API_KEY is required for the live OpenRouter smoke test.")
+    monkeypatch.setenv("OPENROUTER_MODEL", "openrouter/free")
     model = agent_graph._configured_model()
     tool = StructuredTool.from_function(
-        name="groq_tool_call_smoke",
+        name="openrouter_tool_call_smoke",
         description="Return the supplied marker unchanged.",
         func=lambda marker: marker,
     )
-    response = asyncio.run(
-        model.bind_tools([tool]).ainvoke(
-            "Call groq_tool_call_smoke with marker set to twiggy-tool-call-ok. "
-            "Do not answer in plain text."
-        )
-    )
-    assert any(call["name"] == "groq_tool_call_smoke" for call in response.tool_calls)
+
+    async def stream_tool_call():
+        chunks = []
+        async for chunk in model.bind_tools([tool], tool_choice="required").astream(
+            "Call openrouter_tool_call_smoke with marker twiggy-tool-call-ok. Do not answer in plain text."
+        ):
+            chunks.append(chunk)
+        if not chunks:
+            return None
+        response = chunks[0]
+        for chunk in chunks[1:]:
+            response += chunk
+        return response
+
+    response = asyncio.run(stream_tool_call())
+    assert response is not None
+    assert any(call["name"] == "openrouter_tool_call_smoke" for call in response.tool_calls)
 
 

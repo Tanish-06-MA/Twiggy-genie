@@ -30,6 +30,8 @@ async function responseMessage(response) {
   if (response.status === 422) {
     return validationMessage(body?.detail) ?? 'Please check the information and try again.'
   }
+  if (response.status === 413) return typeof body?.detail === 'string' ? body.detail : 'This conversation is too large. Start a new chat or send a shorter request.'
+  if (response.status === 429) return typeof body?.detail === 'string' ? body.detail : 'The AI service is busy. Please wait and try again.'
   if (response.status >= 500) return 'Twiggy Genie could not complete the request. Please try again.'
   if (typeof body?.detail === 'string') return body.detail
   return `The request failed (${response.status}). Please try again.`
@@ -56,4 +58,46 @@ export async function apiRequest(path, { method = 'GET', body, token } = {}) {
   }
   if (response.status === 204) return null
   return response.json()
+}
+
+export async function streamAgentChat({ token, body, onEvent, signal }) {
+  let response
+  try {
+    response = await fetch('/api/agent/chat/stream', {
+      method: 'POST',
+      headers: {
+        Accept: 'text/event-stream',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+      signal,
+    })
+  } catch (error) {
+    if (error.name === 'AbortError') throw error
+    throw new ApiError('Could not connect to Twiggy Genie. Your message is still visible; please retry when connected.')
+  }
+
+  if (!response.ok) throw new ApiError(await responseMessage(response), response.status)
+  if (!response.body) throw new ApiError('The chat stream could not be opened.')
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done })
+      const frames = buffer.split('\n\n')
+      buffer = frames.pop() ?? ''
+      for (const frame of frames) {
+        const data = frame.split('\n').filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trim()).join('\n')
+        if (data) onEvent(JSON.parse(data))
+      }
+      if (done) break
+    }
+  } finally {
+    reader.releaseLock()
+  }
 }

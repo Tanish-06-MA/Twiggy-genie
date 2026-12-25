@@ -8,6 +8,37 @@ from backend.app.services.dietary_guardrails import GuardrailViolation, validate
 from backend.app.services.opening_hours import is_restaurant_open
 
 
+_DIETARY_SEARCH_TERMS = {
+    "veg": "veg",
+    "vegetarian": "veg",
+    "nonveg": "nonveg",
+    "non veg": "nonveg",
+    "non-veg": "nonveg",
+    "eggetarian": "eggetarian",
+    "jain": "jain",
+    "jain-friendly": "jain",
+    "jain friendly": "jain",
+}
+
+
+def _dietary_search_term(cuisine: str | None) -> str | None:
+    if not cuisine:
+        return None
+    normalized = " ".join(cuisine.strip().casefold().split())
+    return _DIETARY_SEARCH_TERMS.get(normalized)
+
+
+def _matches_dietary_search(dish: Dish, dietary_search: str) -> bool:
+    dish_type = (dish.veg_type or "").strip().casefold()
+    if dietary_search == "veg":
+        return dish_type == "veg"
+    if dietary_search == "nonveg":
+        return dish_type == "nonveg"
+    if dietary_search == "eggetarian":
+        return dish_type in {"veg", "egg"}
+    return dish_type == "veg" and bool(dish.jain_friendly)
+
+
 @dataclass(frozen=True)
 class RestaurantMatch:
     restaurant: Restaurant
@@ -56,7 +87,10 @@ def search_restaurants(
         selected_availability = "open"
     restaurants = list(restaurants)
     selected_city = ((city.strip() if city else "") or user.city or "").strip().casefold()
-    selected_cuisine = cuisine.strip().casefold() if cuisine else None
+    dietary_search = _dietary_search_term(cuisine)
+    selected_cuisine = (
+        cuisine.strip().casefold() if cuisine and dietary_search is None else None
+    )
     city_matches = [
         restaurant for restaurant in restaurants
         if not selected_city or restaurant.city.strip().casefold() == selected_city
@@ -71,6 +105,11 @@ def search_restaurants(
     for restaurant, available_dishes in dietary_matches:
         if selected_cuisine and restaurant.cuisine.strip().casefold() != selected_cuisine:
             continue
+        if dietary_search:
+            available_dishes = [
+                dish for dish in available_dishes
+                if _matches_dietary_search(dish, dietary_search)
+            ]
         if min_rating is not None and restaurant.rating < min_rating:
             continue
         if max_price is not None:

@@ -1,4 +1,6 @@
+import csv
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -86,6 +88,96 @@ def test_search_filters_by_city_and_cuisine_and_defaults_to_user_city():
     matches = search_restaurants(restaurants, make_user(), cuisine="south indian")
 
     assert [match.restaurant.id for match in matches] == ["R001"]
+
+
+def test_seeded_vegetarian_search_is_dietary_filter_not_exact_cuisine():
+    data_dir = Path(__file__).resolve().parents[1] / "data"
+    with (data_dir / "dishes.csv").open(encoding="utf-8-sig", newline="") as file:
+        dish_rows = list(csv.DictReader(file))
+    dishes_by_restaurant: dict[str, list[SimpleNamespace]] = {}
+    for row in dish_rows:
+        dishes_by_restaurant.setdefault(row["restaurant_id"], []).append(
+            SimpleNamespace(
+                id=row["id"],
+                veg_type=row["veg_type"],
+                jain_friendly=row["jain_friendly"].strip().casefold() == "true",
+                allergens=row["allergens"].strip() or None,
+                price=int(row["price"]),
+            )
+        )
+    with (data_dir / "restaurants.csv").open(encoding="utf-8-sig", newline="") as file:
+        restaurant_rows = list(csv.DictReader(file))
+    restaurants = [
+        SimpleNamespace(
+            id=row["id"],
+            city=row["city"],
+            cuisine=row["cuisine"],
+            rating=float(row["rating"]),
+            open_hours=row["open_hours"],
+            is_open=row["is_open"].strip().casefold() == "true",
+            dishes=dishes_by_restaurant.get(row["id"], []),
+        )
+        for row in restaurant_rows
+    ]
+    user = make_user("veg")
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+    for availability in ("any", "open", "closed"):
+        baseline = search_restaurants(
+            restaurants, user, city="Bengaluru", availability=availability, now=now
+        )
+        dietary_query = search_restaurants(
+            restaurants,
+            user,
+            city="Bengaluru",
+            cuisine="vegetarian",
+            availability=availability,
+            now=now,
+        )
+        assert [match.restaurant.id for match in dietary_query] == [
+            match.restaurant.id for match in baseline
+        ]
+        assert all(
+            dish.veg_type == "veg"
+            for match in dietary_query
+            for dish in match.eligible_dishes
+        )
+    assert search_restaurants(
+        restaurants, user, city="Bengaluru", cuisine="South Indian", now=now
+    )
+
+
+@pytest.mark.parametrize(
+    ("dietary_term", "expected"),
+    [
+        ("vegetarian", ["R001", "R002"]),
+        ("jain", ["R001"]),
+        ("eggetarian", ["R001", "R002", "R003"]),
+        ("non-veg", ["R004"]),
+    ],
+)
+def test_dietary_search_term_only_filters_authenticated_eligible_dishes(dietary_term, expected):
+    restaurants = [
+        make_restaurant("R001", dishes=[make_dish("D1", veg_type="veg", jain_friendly=True)]),
+        make_restaurant("R002", dishes=[make_dish("D2", veg_type="veg", jain_friendly=False)]),
+        make_restaurant("R003", dishes=[make_dish("D3", veg_type="egg")]),
+        make_restaurant("R004", dishes=[make_dish("D4", veg_type="nonveg")]),
+    ]
+
+    matches = search_restaurants(restaurants, make_user("nonveg"), cuisine=dietary_term)
+
+    assert [match.restaurant.id for match in matches] == expected
+
+
+def test_dietary_search_cannot_expand_authenticated_profile_eligibility():
+    restaurants = [
+        make_restaurant("R001", dishes=[make_dish("D1", veg_type="veg")]),
+        make_restaurant("R002", dishes=[make_dish("D2", veg_type="nonveg")]),
+    ]
+
+    matches = search_restaurants(restaurants, make_user("veg"), cuisine="non-veg")
+
+    assert matches == []
 
 
 def test_search_filters_by_minimum_rating():

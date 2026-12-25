@@ -32,6 +32,11 @@ class RestaurantSearchResponse(BaseModel):
     total: int
 
 
+class MCPRestaurantSearchItem(RestaurantSearchItem):
+    # Scheduled daily hours; is_open is the separately evaluated current status.
+    open_hours: str | None
+
+
 class RestaurantSearchFilterCountsResponse(BaseModel):
     restaurants_before_filtering: int
     after_city_filtering: int
@@ -54,7 +59,11 @@ class RestaurantSearchDiagnosticsResponse(BaseModel):
     filter_counts: RestaurantSearchFilterCountsResponse
 
 
-class MCPRestaurantSearchResponse(RestaurantSearchResponse):
+class MCPRestaurantSearchResponse(BaseModel):
+    results: list[MCPRestaurantSearchItem]
+    page: int
+    page_size: int
+    total: int
     diagnostics: RestaurantSearchDiagnosticsResponse
 
 

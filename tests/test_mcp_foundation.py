@@ -198,6 +198,7 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
             "city", "cuisine", "min_rating", "max_price", "open_now", "availability", "page", "page_size"
         }
         assert "availability='closed'" in by_name["search_restaurants"]["description"]
+        assert "open_hours" in by_name["search_restaurants"]["description"]
         assert "user_id" not in by_name["search_restaurants"]["inputSchema"]["properties"]
         assert "outputSchema" in by_name["search_restaurants"]
         assert by_name["get_menu"]["inputSchema"]["properties"].keys() == {"restaurant_id"}
@@ -255,6 +256,7 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
         assert closed_payload["total"] == 1
         assert [item["id"] for item in closed_payload["results"]] == ["R002"]
         assert all(not item["is_open"] for item in closed_payload["results"])
+        assert closed_payload["results"][0]["open_hours"] == "00:00-23:59"
         diagnostics = closed_payload["diagnostics"]
         assert diagnostics == {
             "city": "Bengaluru",
