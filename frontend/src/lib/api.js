@@ -1,3 +1,14 @@
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')
+
+function apiUrl(path) {
+  if (/^https?:\/\//i.test(path)) return path
+  const relativePath = path.startsWith('/') ? path : `/${path}`
+  const baseWithoutApi = API_BASE_URL.endsWith('/api') && relativePath.startsWith('/api/')
+    ? API_BASE_URL.slice(0, -4)
+    : API_BASE_URL
+  return `${baseWithoutApi}${relativePath}`
+}
+
 export class ApiError extends Error {
   constructor(message, status) {
     super(message)
@@ -44,7 +55,7 @@ export async function apiRequest(path, { method = 'GET', body, token } = {}) {
 
   let response
   try {
-    response = await fetch(path, {
+    response = await fetch(apiUrl(path), {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -63,7 +74,7 @@ export async function apiRequest(path, { method = 'GET', body, token } = {}) {
 export async function streamAgentChat({ token, body, onEvent, signal }) {
   let response
   try {
-    response = await fetch('/api/agent/chat/stream', {
+    response = await fetch(apiUrl('/api/agent/chat/stream'), {
       method: 'POST',
       headers: {
         Accept: 'text/event-stream',
