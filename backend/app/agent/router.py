@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.app.agent.confirmation import (
     ConfirmationIntent,
     classify_confirmation,
+    format_high_value_reconfirmation,
     format_preview_for_confirmation,
 )
 from backend.app.agent.graph import (
@@ -26,7 +27,11 @@ from backend.app.agent.graph import (
     RestaurantSearchRequiredError,
     run_agent_turn,
 )
-from backend.app.agent.mcp_client import MCPToolCallError, place_order_with_confirmation
+from backend.app.agent.mcp_client import (
+    MCPToolCallError,
+    confirm_high_value_order_with_confirmation,
+    place_order_with_confirmation,
+)
 from backend.app.agent.state import RequestPayloadBudgetError
 from backend.app.agent.trace import AgentTrace, build_agent_trace
 from backend.app.auth.dependencies import bearer_scheme, get_current_user
@@ -271,18 +276,55 @@ async def _chat_impl(
                 return await deterministic(
                     "There is no pending order preview to confirm or cancel. Ask me to prepare an order preview first."
                 )
-            claimed = persistence.claim_pending_confirmation(conversation_id, current_user.id)
-            if claimed is None or claimed.order_confirmation_id != pending.order_confirmation_id:
-                return await deterministic(
-                    "There is no longer a pending order preview in this conversation."
-                )
             if intent is ConfirmationIntent.NO:
+                claimed = persistence.claim_pending_confirmation(conversation_id, current_user.id)
+                if claimed is None or claimed.order_confirmation_id != pending.order_confirmation_id:
+                    return await deterministic(
+                        "There is no longer a pending order preview in this conversation."
+                    )
                 return await deterministic(
                     "Cancelled the pending order preview. I did not place an order."
                 )
             if intent is ConfirmationIntent.AMBIGUOUS:
+                claimed = persistence.claim_pending_confirmation(conversation_id, current_user.id)
+                if claimed is None or claimed.order_confirmation_id != pending.order_confirmation_id:
+                    return await deterministic(
+                        "There is no longer a pending order preview in this conversation."
+                    )
                 return await deterministic(
                     "That was not a clear confirmation, so I did not place an order and cleared the preview. Please request a fresh preview, then reply exactly YES or NO."
+                )
+            if datetime.now(timezone.utc) >= _aware(pending.expires_at):
+                persistence.claim_pending_confirmation(conversation_id, current_user.id)
+                return await deterministic(
+                    "That order preview has expired, so I did not place an order. Please review the cart and request a fresh preview."
+                )
+            if pending.requires_extra_confirmation and not pending.extra_confirmed:
+                try:
+                    await confirm_high_value_order_with_confirmation(
+                        credentials.credentials, pending.confirmation_id
+                    )
+                except MCPToolCallError:
+                    persistence.claim_pending_confirmation(conversation_id, current_user.id)
+                    return await deterministic(
+                        "The backend rejected this preview, so no order was placed. Please review the cart and request a fresh preview."
+                    )
+                except Exception as exc:
+                    persistence.claim_pending_confirmation(conversation_id, current_user.id)
+                    logger.error(
+                        "Agent high-value confirmation failed unexpectedly (error_type=%s)",
+                        type(exc).__name__,
+                    )
+                    return await deterministic(
+                        "I could not verify the extra confirmation result, so no order was placed. Please review the cart and request a fresh preview."
+                    )
+                return await deterministic(
+                    format_high_value_reconfirmation(pending.subtotal, _aware(pending.expires_at))
+                )
+            claimed = persistence.claim_pending_confirmation(conversation_id, current_user.id)
+            if claimed is None or claimed.order_confirmation_id != pending.order_confirmation_id:
+                return await deterministic(
+                    "There is no longer a pending order preview in this conversation."
                 )
             if datetime.now(timezone.utc) >= _aware(claimed.expires_at):
                 return await deterministic(
@@ -426,6 +468,14 @@ async def _chat_impl(
         receipt = agent_run.preview_receipt
         if receipt is not None:
             response_text = format_preview_for_confirmation(receipt)
+            # Drop any trailing non-tool-call AIMessage so only the authoritative
+            # receipt message is persisted when a caller does not short-circuit.
+            if (
+                generated_messages
+                and isinstance(generated_messages[-1], AIMessage)
+                and not generated_messages[-1].tool_calls
+            ):
+                generated_messages.pop()
             generated_messages.append(AIMessage(content=response_text))
         else:
             response_message = next(

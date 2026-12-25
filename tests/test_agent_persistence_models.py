@@ -384,7 +384,7 @@ def test_baseline_fresh_database_creates_all_application_tables(tmp_path, monkey
     engine = create_engine(database_url)
     expected = set(Base.metadata.tables) | {"alembic_version"}
     assert set(inspect(engine).get_table_names()) >= expected
-    assert _version_rows(engine) == ["20261225_01"]
+    assert _version_rows(engine) == ["20261226_02"]
     engine.dispose()
 
 
@@ -505,7 +505,7 @@ def test_baseline_ignores_generated_constraint_and_index_names(tmp_path, monkeyp
 
     _upgrade(database_url, monkeypatch)
 
-    assert _version_rows(engine) == ["20261225_01"]
+    assert _version_rows(engine) == ["20261226_02"]
     assert set(inspect(engine).get_table_names()) >= set(Base.metadata.tables)
     engine.dispose()
 
@@ -710,3 +710,54 @@ def _conversation_graph_without_agent_rows(db: Session):
     db.add_all([user, restaurant, dish, cart, confirmation])
     db.flush()
     return user, restaurant, dish, cart, confirmation, None, None
+
+
+def test_high_value_confirmation_migration_upgrade_and_downgrade(tmp_path, monkeypatch):
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'hv-migration.sqlite3').as_posix()}"
+    engine = create_engine(database_url)
+    # Create legacy order_confirmations without the two new columns and stamp 20261225_01.
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE order_confirmations ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "confirmation_id VARCHAR(36) NOT NULL UNIQUE, "
+            "user_id INTEGER NOT NULL, "
+            "cart_id INTEGER, "
+            "restaurant_id VARCHAR(10) NOT NULL, "
+            "subtotal NUMERIC(10, 2) NOT NULL, "
+            "cart_fingerprint VARCHAR(64) NOT NULL, "
+            "created_at DATETIME NOT NULL, "
+            "expires_at DATETIME NOT NULL, "
+            "invalidated BOOLEAN NOT NULL, "
+            "used BOOLEAN NOT NULL)"
+        ))
+        conn.execute(text(
+            "INSERT INTO order_confirmations "
+            "(confirmation_id, user_id, cart_id, restaurant_id, subtotal, cart_fingerprint, "
+            "created_at, expires_at, invalidated, used) "
+            "VALUES ('22222222-2222-4222-8222-222222222222', 1, 1, 'R1', 100, 'abc', "
+            "'2026-12-26 00:00:00', '2026-12-26 00:05:00', 0, 0)"
+        ))
+        conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
+        conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('20261225_01')"))
+
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    command.upgrade(config, "head")
+
+    cols = {col["name"]: col for col in inspect(engine).get_columns("order_confirmations")}
+    assert "requires_extra_confirmation" in cols
+    assert "extra_confirmed" in cols
+    assert cols["requires_extra_confirmation"]["nullable"] is False
+    assert cols["extra_confirmed"]["nullable"] is False
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT requires_extra_confirmation, extra_confirmed FROM order_confirmations"
+        )).one()
+        assert tuple(row) == (0, 0)
+
+    command.downgrade(config, "20261225_01")
+    cols_after = {col["name"] for col in inspect(engine).get_columns("order_confirmations")}
+    assert "requires_extra_confirmation" not in cols_after
+    assert "extra_confirmed" not in cols_after
+    engine.dispose()

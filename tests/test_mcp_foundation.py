@@ -192,11 +192,21 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
         by_name = {tool["name"]: tool for tool in tools_payload}
         assert set(by_name) == {
             "search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order",
-            "update_cart_item", "replace_cart_item", "place_order", "track_order", "cancel_order",
+            "update_cart_item", "replace_cart_item", "confirm_high_value_order",
+            "place_order", "track_order", "cancel_order",
         }
+        assert by_name["confirm_high_value_order"]["inputSchema"]["properties"].keys() == {
+            "confirmation_id"
+        }
+        assert by_name["confirm_high_value_order"]["inputSchema"].get("required") == [
+            "confirmation_id"
+        ]
+        assert "user_id" not in by_name["confirm_high_value_order"]["inputSchema"]["properties"]
+        assert "outputSchema" in by_name["confirm_high_value_order"]
         assert by_name["search_restaurants"]["inputSchema"]["properties"].keys() >= {
             "city", "cuisine", "min_rating", "max_price", "open_now", "availability", "page", "page_size"
         }
+        assert by_name["search_restaurants"]["inputSchema"]["properties"]["page_size"]["default"] == 10
         assert "availability='closed'" in by_name["search_restaurants"]["description"]
         assert "open_hours" in by_name["search_restaurants"]["description"]
         assert "user_id" not in by_name["search_restaurants"]["inputSchema"]["properties"]
@@ -234,6 +244,8 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
             if line.startswith("data: ")
         ))["result"]["structuredContent"]
         assert search_payload["total"] == 3
+        assert search_payload["page"] == 1
+        assert search_payload["page_size"] == 10
         safe_restaurant = next(item for item in search_payload["results"] if item["id"] == "R001")
         assert safe_restaurant["eligible_dish_count"] == 2
         assert "description" not in search_payload["results"][0]
@@ -851,6 +863,178 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
         )
         assert stale_swap_confirmation["isError"] is True
         assert "invalidated" in stale_swap_confirmation["content"][0]["text"].lower()
+
+        # Cross-user cart update and swap must fail and leave owner's cart intact.
+        cross_user_update = call_tool(
+            80, "update_cart_item", {"dish_id": "D006", "quantity": 5}, token=other_active_token
+        )
+        assert cross_user_update["isError"] is True
+        cross_user_swap = call_tool(
+            81,
+            "replace_cart_item",
+            {"old_dish_id": "D006", "new_dish_id": "D001"},
+            token=other_active_token,
+        )
+        assert cross_user_swap["isError"] is True
+        owner_cart = call_tool(82, "view_cart", {})["structuredContent"]
+        assert [(item["dish_id"], item["quantity"]) for item in owner_cart["items"]] == [("D006", 2)]
+
+        # MCP update_cart_item exceeding budget (5 * 120 = 600 > 500) must fail.
+        over_budget_update = call_tool(83, "update_cart_item", {"dish_id": "D006", "quantity": 5})
+        assert over_budget_update["isError"] is True
+        assert "budget" in over_budget_update["content"][0]["text"].lower()
+        owner_cart = call_tool(84, "view_cart", {})["structuredContent"]
+        assert [(item["dish_id"], item["quantity"]) for item in owner_cart["items"]] == [("D006", 2)]
+
+        # Cart update and swap after restaurant closes must fail and preserve the cart.
+        db = sessions()
+        try:
+            db.get(Restaurant, "R001").is_open = False
+            db.commit()
+        finally:
+            db.close()
+        closed_update = call_tool(85, "update_cart_item", {"dish_id": "D006", "quantity": 1})
+        assert closed_update["isError"] is True
+        assert "closed" in closed_update["content"][0]["text"].lower()
+        closed_swap = call_tool(
+            86, "replace_cart_item", {"old_dish_id": "D006", "new_dish_id": "D001"}
+        )
+        assert closed_swap["isError"] is True
+        assert "closed" in closed_swap["content"][0]["text"].lower()
+        db = sessions()
+        try:
+            db.get(Restaurant, "R001").is_open = True
+            db.commit()
+        finally:
+            db.close()
+        owner_cart = call_tool(87, "view_cart", {})["structuredContent"]
+        assert [(item["dish_id"], item["quantity"]) for item in owner_cart["items"]] == [("D006", 2)]
+
+        # Allergen profile change blocks both swapping to an allergen dish and updating an affected item.
+        db = sessions()
+        try:
+            db.get(User, 1).allergens = ["peanuts"]
+            db.commit()
+        finally:
+            db.close()
+        allergen_swap = call_tool(
+            88, "replace_cart_item", {"old_dish_id": "D006", "new_dish_id": "D002"}
+        )
+        assert allergen_swap["isError"] is True
+        assert "allergen" in allergen_swap["content"][0]["text"].lower()
+        db = sessions()
+        try:
+            db.get(Dish, "D006").allergens = "peanuts"
+            db.commit()
+        finally:
+            db.close()
+        allergen_update = call_tool(89, "update_cart_item", {"dish_id": "D006", "quantity": 1})
+        assert allergen_update["isError"] is True
+        assert "allergen" in allergen_update["content"][0]["text"].lower()
+        db = sessions()
+        try:
+            db.get(Dish, "D006").allergens = None
+            db.get(User, 1).allergens = []
+            db.commit()
+        finally:
+            db.close()
+        owner_cart = call_tool(90, "view_cart", {})["structuredContent"]
+        assert [(item["dish_id"], item["quantity"]) for item in owner_cart["items"]] == [("D006", 2)]
+
+        # Cross-user place_order with a FRESH, VALID, UNUSED confirmation must fail
+        # and leave the owner's confirmation and cart untouched.
+        fresh_owner_preview = call_tool(91, "preview_order", {})["structuredContent"]
+        cross_user_place = call_tool(
+            92,
+            "place_order",
+            {"confirmation_id": fresh_owner_preview["confirmation_id"]},
+            token=other_active_token,
+        )
+        assert cross_user_place["isError"] is True
+        assert "does not belong" in cross_user_place["content"][0]["text"].lower()
+        db = sessions()
+        try:
+            owner_conf = db.query(OrderConfirmation).filter_by(
+                confirmation_id=fresh_owner_preview["confirmation_id"]
+            ).one()
+            assert owner_conf.used is False
+            assert owner_conf.invalidated is False
+            assert db.query(Order).filter_by(confirmation_record_id=owner_conf.id).first() is None
+            assert db.query(Cart).filter_by(user_id=1).one()
+        finally:
+            db.close()
+
+        # Owner places that same valid order; another user cannot cancel it via MCP.
+        owner_placed = call_tool(
+            93,
+            "place_order",
+            {"confirmation_id": fresh_owner_preview["confirmation_id"]},
+        )
+        assert owner_placed["isError"] is False
+        owner_order_id = owner_placed["structuredContent"]["order_id"]
+        cross_user_cancel = call_tool(
+            94, "cancel_order", {"order_id": owner_order_id}, token=other_active_token
+        )
+        assert cross_user_cancel["isError"] is True
+        assert "order not found" in cross_user_cancel["content"][0]["text"].lower()
+        db = sessions()
+        try:
+            owner_order = db.get(Order, owner_order_id)
+            assert owner_order.status == "placed"
+            assert owner_order.cancelled_at is None
+        finally:
+            db.close()
+
+        # High-value (> INR 2,000) order requires explicit MCP step-up confirmation.
+        db = sessions()
+        try:
+            db.add(
+                Dish(
+                    id="D007", restaurant_id="R001", name="Grand Veg Feast", veg_type="veg",
+                    jain_friendly=True, spice_level=1, allergens=None, price=2001,
+                    prep_minutes=25, rating=4.6,
+                )
+            )
+            db.get(User, 1).budget = Decimal("3000")
+            db.commit()
+        finally:
+            db.close()
+
+        assert call_tool(95, "add_to_cart", {"dish_id": "D007", "quantity": 1})["isError"] is False
+        hv_preview = call_tool(96, "preview_order", {})["structuredContent"]
+        assert hv_preview["requires_extra_confirmation"] is True
+        hv_confirmation_id = hv_preview["confirmation_id"]
+
+        # Direct place_order bypass before step-up confirmation must fail.
+        hv_bypass = call_tool(97, "place_order", {"confirmation_id": hv_confirmation_id})
+        assert hv_bypass["isError"] is True
+        assert "2,000" in hv_bypass["content"][0]["text"]
+
+        # Wrong user cannot perform step-up confirmation.
+        hv_wrong_user = call_tool(
+            98,
+            "confirm_high_value_order",
+            {"confirmation_id": hv_confirmation_id},
+            token=other_active_token,
+        )
+        assert hv_wrong_user["isError"] is True
+        assert "does not belong" in hv_wrong_user["content"][0]["text"].lower()
+
+        # Owner completes explicit step-up confirmation, then places once.
+        hv_step_up = call_tool(
+            99, "confirm_high_value_order", {"confirmation_id": hv_confirmation_id}
+        )
+        assert hv_step_up["isError"] is False
+        assert hv_step_up["structuredContent"]["extra_confirmed"] is True
+
+        hv_placed = call_tool(100, "place_order", {"confirmation_id": hv_confirmation_id})
+        assert hv_placed["isError"] is False
+        assert hv_placed["structuredContent"]["subtotal"] == "2001"
+
+        # Replay of high-value confirmation must fail.
+        hv_replay = call_tool(101, "place_order", {"confirmation_id": hv_confirmation_id})
+        assert hv_replay["isError"] is True
+        assert "already been used" in hv_replay["content"][0]["text"].lower()
 
         subsequent_without_token = client.get(
             "/mcp",

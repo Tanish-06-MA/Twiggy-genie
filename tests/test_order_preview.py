@@ -495,3 +495,121 @@ def test_tracking_advances_and_persists_due_status(order_api):
     assert response.json()["status"] == "accepted"
     with sessions() as db:
         assert db.get(Order, order_id).status == "accepted"
+
+
+@pytest.mark.parametrize(
+    ("price", "expects_extra"),
+    [(1999, False), (2000, False), (2001, True)],
+)
+def test_high_value_threshold_is_strictly_above_2000(order_api, price, expects_extra):
+    client, sessions, _ = order_api
+    with sessions() as db:
+        db.get(User, 1).budget = Decimal("3000")
+        db.add(
+            Dish(
+                id="DHV", restaurant_id="R001", name="Feast Platter", veg_type="veg",
+                jain_friendly=True, spice_level=1, allergens=None, price=price,
+                prep_minutes=20, rating=4.5,
+            )
+        )
+        db.commit()
+
+    assert _add_item(client, "DHV", 1).status_code == 200
+    preview = client.post("/api/orders/preview").json()
+    assert preview["requires_extra_confirmation"] is expects_extra
+    confirmation_id = preview["confirmation_id"]
+
+    if not expects_extra:
+        # Low-value / exact 2000 cannot use step-up endpoint and places normally in 1 step.
+        assert client.post(
+            "/api/orders/confirm-high-value", json={"confirmation_id": confirmation_id}
+        ).status_code == 409
+        placed = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+        assert placed.status_code == 201
+        assert Decimal(placed.json()["subtotal"]) == Decimal(price)
+    else:
+        # Direct placement without step-up confirmation is blocked.
+        bypass = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+        assert bypass.status_code == 409
+        assert "2,000" in bypass.json()["detail"]
+        with sessions() as db:
+            record = db.scalar(
+                select(OrderConfirmation).where(
+                    OrderConfirmation.confirmation_id == confirmation_id
+                )
+            )
+            assert record.used is False
+            assert record.extra_confirmed is False
+            assert db.scalar(select(Cart).where(Cart.user_id == 1)) is not None
+
+
+def test_high_value_step_up_enforces_ownership_expiry_mutation_and_replay(order_api):
+    client, sessions, set_user = order_api
+    with sessions() as db:
+        db.get(User, 1).budget = Decimal("5000")
+        db.add(
+            Dish(
+                id="DHV2", restaurant_id="R001", name="Party Box", veg_type="veg",
+                jain_friendly=True, spice_level=1, allergens=None, price=2001,
+                prep_minutes=25, rating=4.6,
+            )
+        )
+        db.commit()
+
+    assert _add_item(client, "DHV2", 1).status_code == 200
+    confirmation_id = _preview_confirmation(client)
+
+    # Wrong user cannot step-up confirm.
+    set_user(2)
+    wrong_user = client.post(
+        "/api/orders/confirm-high-value", json={"confirmation_id": confirmation_id}
+    )
+    assert wrong_user.status_code == 409
+    assert "does not belong" in wrong_user.json()["detail"].lower()
+
+    # Owner completes step-up confirmation; repeating step-up fails.
+    set_user(1)
+    confirmed = client.post(
+        "/api/orders/confirm-high-value", json={"confirmation_id": confirmation_id}
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["extra_confirmed"] is True
+    repeated_confirm = client.post(
+        "/api/orders/confirm-high-value", json={"confirmation_id": confirmation_id}
+    )
+    assert repeated_confirm.status_code == 409
+    assert "already been completed" in repeated_confirm.json()["detail"].lower()
+
+    # Expiry between step-up confirmation and placement blocks placement.
+    with sessions() as db:
+        record = db.scalar(
+            select(OrderConfirmation).where(OrderConfirmation.confirmation_id == confirmation_id)
+        )
+        record.expires_at = datetime.utcnow() - timedelta(seconds=1)
+        db.commit()
+    expired_place = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert expired_place.status_code == 409
+    assert "expired" in expired_place.json()["detail"].lower()
+
+    # Restore expiry, then mutate cart between step-up and placement -> invalidated.
+    with sessions() as db:
+        record = db.scalar(
+            select(OrderConfirmation).where(OrderConfirmation.confirmation_id == confirmation_id)
+        )
+        record.expires_at = datetime.utcnow() + timedelta(minutes=5)
+        db.commit()
+    assert _add_item(client, "D001", 1).status_code == 200
+    mutated_place = client.post("/api/orders", json={"confirmation_id": confirmation_id})
+    assert mutated_place.status_code == 409
+    assert "invalidated" in mutated_place.json()["detail"].lower()
+
+    # Fresh high-value preview -> step-up -> place -> replay rejected.
+    fresh_id = _preview_confirmation(client)
+    assert client.post(
+        "/api/orders/confirm-high-value", json={"confirmation_id": fresh_id}
+    ).status_code == 200
+    placed = client.post("/api/orders", json={"confirmation_id": fresh_id})
+    assert placed.status_code == 201
+    replay = client.post("/api/orders", json={"confirmation_id": fresh_id})
+    assert replay.status_code == 409
+    assert "already been used" in replay.json()["detail"].lower()

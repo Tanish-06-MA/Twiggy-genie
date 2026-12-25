@@ -1,1 +1,313 @@
 @import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Instrument Serif", ui-serif, Georgia, Cambria, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-saffron-50: #fff6f1;
+  --color-saffron-100: #fce7da;
+  --color-saffron-200: #f8cdb4;
+  --color-saffron-400: #e87a47;
+  --color-saffron-500: #d9521e;
+  --color-saffron-600: #c04314;
+  --color-saffron-700: #9d350f;
+
+  --color-sage-50: #eff8f3;
+  --color-sage-100: #d7ede0;
+  --color-sage-600: #1f724d;
+  --color-sage-700: #185b3d;
+
+  --color-ink-900: #211b17;
+  --color-ink-800: #332a24;
+  --color-ink-600: #5c5048;
+  --color-ink-500: #75685e;
+  --color-ink-400: #94877d;
+  --color-ink-200: #e6ddd4;
+  --color-ink-100: #f1ebe4;
+
+  --shadow-glass: 0 8px 32px rgba(48, 32, 18, 0.06), 0 1px 2px rgba(48, 32, 18, 0.04);
+  --shadow-glass-lg: 0 20px 56px rgba(48, 32, 18, 0.1), 0 2px 6px rgba(48, 32, 18, 0.04);
+  --shadow-composer: 0 12px 32px rgba(56, 35, 18, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    color: var(--color-ink-900);
+    background-color: #f8f3ed;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+/* Ambient culinary glass canvas — pure CSS, zero image overhead */
+.atelier-bg {
+  background-color: #f8f3ed;
+  background-image:
+    radial-gradient(62% 52% at 10% 6%, rgba(252, 212, 181, 0.58) 0%, rgba(252, 212, 181, 0) 68%),
+    radial-gradient(48% 48% at 92% 10%, rgba(206, 232, 215, 0.52) 0%, rgba(206, 232, 215, 0) 70%),
+    radial-gradient(56% 52% at 78% 92%, rgba(249, 224, 198, 0.45) 0%, rgba(249, 224, 198, 0) 68%),
+    radial-gradient(42% 40% at 18% 88%, rgba(235, 222, 210, 0.55) 0%, rgba(235, 222, 210, 0) 70%);
+  background-attachment: fixed;
+}
+
+/* Thoughtful glassmorphism surfaces with high-contrast legibility */
+.glass-surface {
+  background: rgba(255, 253, 250, 0.76);
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow: var(--shadow-glass);
+}
+
+.glass-card {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  border: 1px solid rgba(226, 215, 203, 0.72);
+  box-shadow: 0 4px 20px rgba(48, 32, 18, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.glass-header {
+  background: rgba(253, 249, 245, 0.78);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border-bottom: 1px solid rgba(224, 213, 202, 0.65);
+}
+
+.glass-composer {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(20px) saturate(155%);
+  -webkit-backdrop-filter: blur(20px) saturate(155%);
+  border: 1px solid rgba(224, 212, 200, 0.82);
+  box-shadow: var(--shadow-composer);
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.glass-composer:focus-within {
+  background: rgba(255, 255, 255, 0.95);
+  border-color: rgba(217, 82, 30, 0.52);
+  box-shadow:
+    0 14px 36px rgba(192, 67, 20, 0.1),
+    0 0 0 3px rgba(217, 82, 30, 0.11),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
+.saffron-btn {
+  background: linear-gradient(135deg, #e05d28 0%, #bf4214 100%);
+  box-shadow: 0 6px 16px rgba(191, 66, 20, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  transition: transform 140ms ease, box-shadow 160ms ease, filter 160ms ease;
+}
+
+.saffron-btn:hover:not(:disabled) {
+  filter: brightness(1.04);
+  box-shadow: 0 8px 20px rgba(191, 66, 20, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.saffron-btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.985);
+}
+
+/* Custom subtle scrollbars */
+.atelier-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 135, 125, 0.35) transparent;
+}
+
+.atelier-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.atelier-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.atelier-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 135, 125, 0.32);
+  border-radius: 999px;
+}
+
+.atelier-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(117, 104, 94, 0.48);
+}
+
+/* Subtle animations */
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes drawerIn {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes geniePulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+    transform: scale(0.82);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes shimmerSlide {
+  0% {
+    background-position: -180% 0;
+  }
+  100% {
+    background-position: 180% 0;
+  }
+}
+
+@keyframes cursorBlink {
+  0%,
+  45% {
+    opacity: 1;
+  }
+  55%,
+  100% {
+    opacity: 0.15;
+  }
+}
+
+.animate-fade-up {
+  animation: fadeUp 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-modal-in {
+  animation: modalIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-drawer-in {
+  animation: drawerIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.genie-dot {
+  animation: geniePulse 1.3s ease-in-out infinite;
+}
+
+.genie-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.genie-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.streaming-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(241, 235, 228, 0.9) 20%,
+    rgba(255, 246, 241, 0.98) 50%,
+    rgba(241, 235, 228, 0.9) 80%
+  );
+  background-size: 200% 100%;
+  animation: shimmerSlide 1.8s ease-in-out infinite;
+}
+
+.streaming-cursor::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 15px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #e05d28 0%, #bf4214 100%);
+  animation: cursorBlink 900ms ease-in-out infinite;
+}
+
+/* Reduced motion accessibility */
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up,
+  .animate-modal-in,
+  .animate-drawer-in,
+  .genie-dot,
+  .streaming-shimmer,
+  .streaming-cursor::after {
+    animation: none !important;
+  }
+}
+
+/* Scoped Markdown typography rules for clean tables, lists, and code */
+.genie-markdown > :first-child {
+  margin-top: 0;
+}
+
+.genie-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.genie-markdown li > p {
+  margin-top: 0.2rem;
+  margin-bottom: 0.2rem;
+}
+
+.genie-markdown li > ul,
+.genie-markdown li > ol {
+  margin-top: 0.3rem;
+  margin-bottom: 0.25rem;
+}
+
+.genie-markdown table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.genie-markdown tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.genie-markdown th:first-child,
+.genie-markdown td:first-child {
+  padding-left: 0.875rem;
+}
+
+.genie-markdown th:last-child,
+.genie-markdown td:last-child {
+  padding-right: 0.875rem;
+}

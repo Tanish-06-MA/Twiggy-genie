@@ -11,10 +11,20 @@ from sqlalchemy.orm import Session
 from backend.app.models.order_confirmation import OrderConfirmation
 from backend.app.models.cart import Cart
 from backend.app.models.user import User
-from backend.app.services.cart_service import CartError, validated_cart_snapshot
+from backend.app.services.cart_service import (
+    CartError,
+    authoritative_user_for_update,
+    validated_cart_snapshot,
+)
 
 
 CONFIRMATION_TTL = timedelta(minutes=5)
+HIGH_VALUE_ORDER_THRESHOLD = Decimal("2000.00")
+
+
+def requires_high_value_confirmation(subtotal: Decimal) -> bool:
+    """Orders strictly above INR 2,000 require an extra explicit confirmation."""
+    return Decimal(subtotal) > HIGH_VALUE_ORDER_THRESHOLD
 
 
 class ConfirmationError(ValueError):
@@ -39,6 +49,7 @@ def create_order_preview(db: Session, current_user: User) -> dict:
     created_at = datetime.utcnow()
     expires_at = created_at + CONFIRMATION_TTL
     confirmation_id = str(uuid4())
+    needs_extra = requires_high_value_confirmation(subtotal)
     confirmation = OrderConfirmation(
         confirmation_id=confirmation_id,
         user_id=user.id,
@@ -50,6 +61,8 @@ def create_order_preview(db: Session, current_user: User) -> dict:
         expires_at=expires_at,
         invalidated=False,
         used=False,
+        requires_extra_confirmation=needs_extra,
+        extra_confirmed=False,
     )
     db.add(confirmation)
     db.commit()
@@ -59,6 +72,7 @@ def create_order_preview(db: Session, current_user: User) -> dict:
         "items": lines,
         "subtotal": subtotal,
         "expires_at": expires_at,
+        "requires_extra_confirmation": needs_extra,
     }
 
 
@@ -74,10 +88,45 @@ def validate_confirmation(
     return confirmation
 
 
+def confirm_high_value_order(
+    db: Session,
+    current_user: User,
+    confirmation_id: str,
+) -> dict:
+    """Record the explicit step-up confirmation required for orders above INR 2,000."""
+    try:
+        user = authoritative_user_for_update(db, current_user)
+        confirmation, user, cart, subtotal, _ = validated_confirmation_snapshot(
+            db, user, confirmation_id, require_extra_confirmation=False
+        )
+        if not confirmation.requires_extra_confirmation:
+            raise ConfirmationError(
+                "This order preview does not require additional high-value confirmation."
+            )
+        if confirmation.extra_confirmed:
+            raise ConfirmationError("High-value confirmation has already been completed.")
+        confirmation.extra_confirmed = True
+        response = {
+            "confirmation_id": confirmation.confirmation_id,
+            "restaurant": {"id": cart.restaurant_id, "name": cart.restaurant.name},
+            "subtotal": subtotal,
+            "requires_extra_confirmation": confirmation.requires_extra_confirmation,
+            "extra_confirmed": confirmation.extra_confirmed,
+            "expires_at": confirmation.expires_at,
+        }
+        db.commit()
+        return response
+    except Exception:
+        db.rollback()
+        raise
+
+
 def validated_confirmation_snapshot(
     db: Session,
     current_user: User,
     confirmation_id: str,
+    *,
+    require_extra_confirmation: bool = True,
 ) -> tuple[OrderConfirmation, User, Cart, Decimal, list[dict]]:
     """Lock and validate a confirmation and return its authoritative current cart snapshot."""
     confirmation = db.scalar(
@@ -105,4 +154,12 @@ def validated_confirmation_snapshot(
         raise ConfirmationError("Cart changed after this preview was created.")
     if confirmation.subtotal != subtotal:
         raise ConfirmationError("Cart subtotal changed after this preview was created.")
+    if (
+        require_extra_confirmation
+        and confirmation.requires_extra_confirmation
+        and not confirmation.extra_confirmed
+    ):
+        raise ConfirmationError(
+            "Orders above INR 2,000 require an additional explicit confirmation before placement."
+        )
     return confirmation, user, cart, subtotal, lines

@@ -5,11 +5,18 @@ from pydantic import Field
 
 from backend.app.database import SessionLocal
 from backend.app.models.user import User
-from backend.app.schemas.order import OrderPreviewResponse
+from backend.app.schemas.order import (
+    HighValueConfirmationResponse,
+    OrderPreviewResponse,
+)
 from backend.app.schemas.placed_order import PlacedOrderResponse
 from backend.app.schemas.tracking import OrderTrackingResponse
 from backend.app.services.cart_service import CartError
-from backend.app.services.order_preview import ConfirmationError, create_order_preview
+from backend.app.services.order_preview import (
+    ConfirmationError,
+    confirm_high_value_order as confirm_high_value_order_service,
+    create_order_preview,
+)
 from backend.app.services.order_placement import place_order as place_order_service
 from backend.app.services.order_tracking import (
     cancel_order as cancel_order_service,
@@ -36,6 +43,34 @@ def register_order_tools(server) -> None:
             except CartError as exc:
                 raise ToolError(exc.detail) from None
             return OrderPreviewResponse.model_validate(preview)
+        finally:
+            db.close()
+
+    @server.tool(
+        name="confirm_high_value_order",
+        description="Record the additional explicit confirmation required before placing an order above INR 2,000.",
+        structured_output=True,
+    )
+    def confirm_high_value_order(
+        confirmation_id: Annotated[
+            str,
+            Field(
+                min_length=36,
+                max_length=36,
+                pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+            ),
+        ],
+    ) -> HighValueConfirmationResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                result = confirm_high_value_order_service(db, user, confirmation_id)
+            except ConfirmationError as exc:
+                raise ToolError(str(exc)) from None
+            return HighValueConfirmationResponse.model_validate(result)
         finally:
             db.close()
 

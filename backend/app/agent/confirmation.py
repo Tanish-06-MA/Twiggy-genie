@@ -103,5 +103,21 @@ def format_preview_for_confirmation(receipt: PreviewReceipt) -> str:
     lines.append(f"Total: INR {preview.get('subtotal', '?')}")
     expiry = receipt.expires_at.isoformat().replace("+00:00", " UTC")
     lines.append(f"This preview expires at {expiry}.")
+    if preview.get("requires_extra_confirmation"):
+        lines.append(
+            "This order exceeds INR 2,000 and requires an additional explicit confirmation before it can be placed."
+        )
     lines.append("Reply YES to place this exact order, or NO to discard this preview.")
     return "\n".join(lines)
+
+
+def format_high_value_reconfirmation(subtotal: Any, expires_at: Any) -> str:
+    expiry = expires_at.isoformat().replace("+00:00", " UTC")
+    return "\n".join(
+        [
+            f"High-value order check: your order total is INR {subtotal}, which exceeds INR 2,000.",
+            "No order has been placed yet.",
+            f"This preview expires at {expiry}.",
+            "Please confirm a second time. Reply YES to place this exact order, or NO to discard this preview.",
+        ]
+    )

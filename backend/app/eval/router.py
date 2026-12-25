@@ -40,8 +40,10 @@ def create_evaluation_token(
     db.commit()
     db.refresh(user)
 
+    access_token = create_access_token(user.id)
     return EvaluationTokenResponse(
-        access_token=create_access_token(user.id),
+        token=access_token,
+        access_token=access_token,
         expires_in=ACCESS_TOKEN_EXPIRE_SECONDS,
         user=user,
     )

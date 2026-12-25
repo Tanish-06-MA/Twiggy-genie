@@ -58,7 +58,7 @@ def register_restaurant_tools(server) -> None:
         open_now: bool = False,
         availability: Literal["any", "open", "closed"] = "any",
         page: Annotated[int, Field(ge=1)] = 1,
-        page_size: Annotated[int, Field(ge=1, le=100)] = 20,
+        page_size: Annotated[int, Field(ge=1, le=100)] = 10,
     ) -> MCPRestaurantSearchResponse:
         db = SessionLocal()
         try:

@@ -6,11 +6,19 @@ from sqlalchemy.orm import Session
 from backend.app.auth.dependencies import get_current_user
 from backend.app.database import get_db
 from backend.app.models.user import User
-from backend.app.schemas.order import OrderPreviewResponse
+from backend.app.schemas.order import (
+    HighValueConfirmationRequest,
+    HighValueConfirmationResponse,
+    OrderPreviewResponse,
+)
 from backend.app.schemas.placed_order import PlaceOrderRequest, PlacedOrderResponse
 from backend.app.schemas.tracking import OrderTrackingResponse
 from backend.app.services.cart_service import CartError
-from backend.app.services.order_preview import ConfirmationError, create_order_preview
+from backend.app.services.order_preview import (
+    ConfirmationError,
+    confirm_high_value_order,
+    create_order_preview,
+)
 from backend.app.services.order_placement import place_order
 from backend.app.services.order_tracking import cancel_order, get_order, order_response
 
@@ -27,6 +35,18 @@ def preview_order(
         return create_order_preview(db, current_user)
     except CartError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+
+@router.post("/confirm-high-value", response_model=HighValueConfirmationResponse)
+def confirm_high_value_order_endpoint(
+    payload: HighValueConfirmationRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> HighValueConfirmationResponse:
+    try:
+        return confirm_high_value_order(db, current_user, payload.confirmation_id)
+    except ConfirmationError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
 
 
 @router.post("", response_model=PlacedOrderResponse, status_code=status.HTTP_201_CREATED)

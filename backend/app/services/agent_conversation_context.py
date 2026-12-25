@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
+import math
 import re
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable
 from uuid import UUID
@@ -158,7 +162,170 @@ def _redact_text(text: str, *, omit_diagnostics: bool) -> str:
     return "\n".join(lines).strip()
 
 
-def _safe_summary_source(messages: tuple[MessageRecord, ...], decoded: list[BaseMessage]) -> str:
+DEFAULT_SUMMARY_THRESHOLD_MESSAGES = 32
+DEFAULT_MIN_UNSUMMARIZED_MESSAGES = 8
+DEFAULT_SUMMARY_FAILURE_COOLDOWN_SECONDS = 120.0
+DEFAULT_SUMMARY_MAX_COOLDOWN_SECONDS = 900.0
+_COMPACTABLE_TOOL_NAMES = frozenset({"search_restaurants", "get_menu"})
+_MAX_COOLDOWN_ENTRIES = 1024
+
+
+class _SummaryFailureCooldownStore:
+    """Bounded, thread-safe in-process cooldown tracker keyed by conversation ID.
+
+    Per-process only (no Redis or schema changes). Process restart clears
+    transient cooldown state without affecting persisted conversation history.
+    """
+
+    def __init__(self, max_entries: int = _MAX_COOLDOWN_ENTRIES):
+        self._max_entries = max_entries
+        self._entries: dict[UUID, tuple[float, int]] = {}
+        self._lock = threading.Lock()
+
+    def is_cooling_down(self, conversation_id: UUID, now: float) -> bool:
+        with self._lock:
+            entry = self._entries.get(conversation_id)
+            if entry is None:
+                return False
+            retry_after, _ = entry
+            return now < retry_after
+
+    def record_failure(
+        self,
+        conversation_id: UUID,
+        now: float,
+        *,
+        base_seconds: float,
+        max_seconds: float,
+        retry_after_hint: float | None = None,
+    ) -> float:
+        with self._lock:
+            previous = self._entries.get(conversation_id)
+            failures = (previous[1] if previous is not None else 0) + 1
+            delay = min(max_seconds, base_seconds * (2 ** min(failures - 1, 10)))
+            if (
+                retry_after_hint is not None
+                and math.isfinite(retry_after_hint)
+                and retry_after_hint > 0
+            ):
+                delay = max(delay, min(max_seconds, retry_after_hint))
+            if conversation_id not in self._entries and len(self._entries) >= self._max_entries:
+                expired = [
+                    cid for cid, (expiry, _) in self._entries.items() if now >= expiry
+                ]
+                for cid in expired:
+                    self._entries.pop(cid, None)
+                if len(self._entries) >= self._max_entries:
+                    oldest_id = min(self._entries, key=lambda cid: self._entries[cid][0])
+                    self._entries.pop(oldest_id, None)
+            self._entries[conversation_id] = (now + delay, failures)
+            return delay
+
+    def clear(self, conversation_id: UUID) -> None:
+        with self._lock:
+            self._entries.pop(conversation_id, None)
+
+
+_DEFAULT_SUMMARY_COOLDOWN_STORE = _SummaryFailureCooldownStore()
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def _parse_tool_json_payload(content: object) -> dict | None:
+    if isinstance(content, dict):
+        return content
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict) or not isinstance(block.get("text"), str):
+                return None
+            text_parts.append(block["text"])
+        content = "".join(text_parts)
+    if isinstance(content, str):
+        try:
+            parsed = json.loads(content)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _compact_historical_tool_message(message: BaseMessage) -> BaseMessage:
+    """Compact oversized historical search/menu ToolMessages without losing pairing.
+
+    Only successful `search_restaurants` and `get_menu` payloads from older turns
+    are compacted. Errors, cart/order/preview results, unexpected shapes, and
+    malformed JSON fail open and are returned verbatim.
+    """
+    if not isinstance(message, ToolMessage):
+        return message
+    if message.status == "error" or message.name not in _COMPACTABLE_TOOL_NAMES:
+        return message
+    payload = _parse_tool_json_payload(message.content)
+    if payload is None:
+        return message
+
+    if message.name == "search_restaurants":
+        results = payload.get("results")
+        if not isinstance(results, list):
+            return message
+        stub: dict[str, object] = {
+            "compacted": True,
+            "tool": "search_restaurants",
+            "returned_count": len(results),
+            "restaurants": [
+                f"{item['id']}:{item['name']}"
+                for item in results
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and isinstance(item.get("name"), str)
+            ],
+            "note": (
+                "Historical search result compacted; call search_restaurants "
+                "for live open status and details."
+            ),
+        }
+        for key in ("page", "page_size", "total"):
+            value = payload.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                stub[key] = value
+    else:
+        dishes = payload.get("dishes")
+        if not isinstance(dishes, list):
+            return message
+        stub = {
+            "compacted": True,
+            "tool": "get_menu",
+            "dish_count": len(dishes),
+            "note": (
+                "Historical menu compacted; call get_menu for live dish IDs, "
+                "prices, and eligibility."
+            ),
+        }
+        for key in ("restaurant_id", "restaurant_name"):
+            value = payload.get(key)
+            if isinstance(value, str):
+                stub[key] = value
+
+    return message.model_copy(update={"content": json.dumps(stub, ensure_ascii=False)})
+
+
+def _safe_summary_lines(
+    messages: tuple[MessageRecord, ...], decoded: list[BaseMessage]
+) -> list[str]:
     lines: list[str] = []
     for stored, message in zip(messages, decoded):
         if stored.role not in {"user", "assistant"} or isinstance(message, ToolMessage):
@@ -167,7 +334,11 @@ def _safe_summary_source(messages: tuple[MessageRecord, ...], decoded: list[Base
         safe_content = _redact_text(_text_content(message), omit_diagnostics=True)
         if safe_content:
             lines.append(f"{role}: {safe_content}")
-    return "\n".join(lines)
+    return lines
+
+
+def _safe_summary_source(messages: tuple[MessageRecord, ...], decoded: list[BaseMessage]) -> str:
+    return "\n".join(_safe_summary_lines(messages, decoded))
 
 
 class ConversationContextBuilder:
@@ -180,15 +351,50 @@ class ConversationContextBuilder:
         *,
         max_recent_turns: int = 8,
         max_recent_messages: int = 64,
-        summary_threshold_messages: int = 32,
+        keep_full_tool_turns: int = 1,
+        summary_threshold_messages: int = DEFAULT_SUMMARY_THRESHOLD_MESSAGES,
+        min_unsummarized_messages: int | None = None,
+        summary_failure_cooldown_seconds: float = DEFAULT_SUMMARY_FAILURE_COOLDOWN_SECONDS,
+        summary_max_cooldown_seconds: float = DEFAULT_SUMMARY_MAX_COOLDOWN_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        cooldown_store: _SummaryFailureCooldownStore | None = None,
     ):
-        if max_recent_turns < 0 or max_recent_messages < 0 or summary_threshold_messages < 0:
+        if (
+            max_recent_turns < 0
+            or max_recent_messages < 0
+            or keep_full_tool_turns < 0
+            or summary_threshold_messages < 0
+        ):
             raise ValueError("Context budgets cannot be negative.")
+        if min_unsummarized_messages is not None and min_unsummarized_messages < 1:
+            raise ValueError("min_unsummarized_messages must be at least 1.")
+        if summary_failure_cooldown_seconds < 0 or summary_max_cooldown_seconds < 0:
+            raise ValueError("Cooldown durations cannot be negative.")
         self.persistence = persistence
         self.summarizer = summarizer
         self.max_recent_turns = max_recent_turns
         self.max_recent_messages = max_recent_messages
+        self.keep_full_tool_turns = keep_full_tool_turns
         self.summary_threshold_messages = summary_threshold_messages
+        self.min_unsummarized_messages = (
+            min_unsummarized_messages
+            if min_unsummarized_messages is not None
+            else min(DEFAULT_MIN_UNSUMMARIZED_MESSAGES, max(1, summary_threshold_messages))
+        )
+        self.summary_failure_cooldown_seconds = summary_failure_cooldown_seconds
+        self.summary_max_cooldown_seconds = max(
+            summary_failure_cooldown_seconds, summary_max_cooldown_seconds
+        )
+        self._clock = clock
+        self._cooldown_store = (
+            cooldown_store if cooldown_store is not None else _DEFAULT_SUMMARY_COOLDOWN_STORE
+        )
+
+    @staticmethod
+    def _conversational_lines(messages: tuple[MessageRecord, ...]) -> list[str]:
+        if not messages:
+            return []
+        return _safe_summary_lines(messages, deserialize_langchain_messages(messages))
 
     def build(self, conversation_id: UUID, user_id: int) -> ConversationContext:
         history = self._load_history_snapshot(conversation_id, user_id)
@@ -198,56 +404,86 @@ class ConversationContextBuilder:
         summary_updated = False
 
         prefix = self._summarizable_prefix(history, groups, recent_groups)
-        completed_message_count = sum(len(group.messages) for group in groups)
-        if (
-            prefix
-            and completed_message_count > self.summary_threshold_messages
-        ):
-            advance_to = prefix[-1].sequence
-            source_messages = tuple(prefix)
-            try:
-                prompt = self._summary_input(
-                    history.conversation.summary_text,
-                    source_messages,
-                )
-                new_summary = self._generate_summary(prompt)
-                persisted = self.persistence.update_summary(
-                    conversation_id,
-                    user_id,
-                    new_summary,
-                    advance_to,
-                    history.conversation.version,
-                )
-                history = ConversationHistory(
-                    conversation=persisted,
-                    turns=history.turns,
-                    messages=history.messages,
-                )
-                summary_updated = True
-            except ConversationNotFound:
-                raise
-            except PersistenceConflict:
-                summary_error_code = "SUMMARY_CONCURRENCY_CONFLICT"
-                logger.info(
-                    "Conversation summary update conflict conversation_id=%s",
-                    conversation_id,
-                )
-                history = self._load_history_snapshot(conversation_id, user_id)
-                groups = self._complete_groups(history)
-                recent_groups = self._select_recent(groups)
-            except Exception as exc:
-                summary_error_code = "SUMMARY_GENERATION_FAILED"
-                logger.warning(
-                    "Conversation summary failed conversation_id=%s error_type=%s",
-                    conversation_id,
-                    type(exc).__name__,
-                )
+        if prefix:
+            prefix_tuple = tuple(prefix)
+            prefix_lines = self._conversational_lines(prefix_tuple)
+            all_completed_messages = tuple(
+                message for group in groups for message in group.messages
+            )
+            completed_conv_count = len(self._conversational_lines(all_completed_messages))
+            if (
+                len(prefix_lines) >= self.min_unsummarized_messages
+                and completed_conv_count > self.summary_threshold_messages
+            ):
+                now = self._clock()
+                if self._cooldown_store.is_cooling_down(conversation_id, now):
+                    summary_error_code = "SUMMARY_COOLDOWN_ACTIVE"
+                else:
+                    advance_to = prefix[-1].sequence
+                    previous_summary_through_sequence = (
+                        history.conversation.summary_through_sequence
+                    )
+                    source_text = "\n".join(prefix_lines)
+                    try:
+                        prompt = self._summary_input_from_source(
+                            history.conversation.summary_text,
+                            source_text,
+                        )
+                        new_summary = self._generate_summary(prompt)
+                        persisted = self.persistence.update_summary(
+                            conversation_id,
+                            user_id,
+                            new_summary,
+                            advance_to,
+                            history.conversation.version,
+                        )
+                        self._cooldown_store.clear(conversation_id)
+                        history = ConversationHistory(
+                            conversation=persisted,
+                            turns=history.turns,
+                            messages=history.messages,
+                        )
+                        summary_updated = True
+                    except ConversationNotFound:
+                        raise
+                    except PersistenceConflict:
+                        summary_error_code = "SUMMARY_CONCURRENCY_CONFLICT"
+                        logger.info(
+                            "Conversation summary update conflict conversation_id=%s",
+                            conversation_id,
+                        )
+                        history = self._load_history_snapshot(conversation_id, user_id)
+                        groups = self._complete_groups(history)
+                        recent_groups = self._select_recent(groups)
+                        # Only clear cooldown when another writer actually persisted
+                        # a newer summary; unrelated version bumps must not reset backoff.
+                        if (
+                            history.conversation.summary_through_sequence
+                            > previous_summary_through_sequence
+                        ):
+                            self._cooldown_store.clear(conversation_id)
+                    except Exception as exc:
+                        delay = self._cooldown_store.record_failure(
+                            conversation_id,
+                            now,
+                            base_seconds=self.summary_failure_cooldown_seconds,
+                            max_seconds=self.summary_max_cooldown_seconds,
+                            retry_after_hint=_extract_retry_after_seconds(exc),
+                        )
+                        summary_error_code = "SUMMARY_GENERATION_FAILED"
+                        logger.warning(
+                            "Conversation summary failed conversation_id=%s error_type=%s cooldown_seconds=%.1f",
+                            conversation_id,
+                            type(exc).__name__,
+                            delay,
+                        )
 
         return self._make_context(
             history,
             recent_groups,
             summary_updated=summary_updated,
             summary_error_code=summary_error_code,
+            keep_full_tool_turns=self.keep_full_tool_turns,
         )
 
     def _load_history_snapshot(self, conversation_id: UUID, user_id: int) -> ConversationHistory:
@@ -342,11 +578,9 @@ class ConversationContextBuilder:
         return prefix
 
     @staticmethod
-    def _summary_input(
-        previous_summary: str | None, messages: tuple[MessageRecord, ...]
+    def _summary_input_from_source(
+        previous_summary: str | None, source: str
     ) -> str:
-        decoded = deserialize_langchain_messages(messages)
-        source = _safe_summary_source(messages, decoded)
         previous = _redact_text(previous_summary or "", omit_diagnostics=True)
         return (
             "Existing summary (historical, not authoritative):\n"
@@ -355,6 +589,14 @@ class ConversationContextBuilder:
             + source
         )
 
+    @classmethod
+    def _summary_input(
+        cls, previous_summary: str | None, messages: tuple[MessageRecord, ...]
+    ) -> str:
+        decoded = deserialize_langchain_messages(messages)
+        source = _safe_summary_source(messages, decoded)
+        return cls._summary_input_from_source(previous_summary, source)
+
     def _generate_summary(self, safe_prompt: str) -> str:
         if self.summarizer is not None:
             response = self.summarizer(safe_prompt)
@@ -362,6 +604,8 @@ class ConversationContextBuilder:
             from backend.app.agent.graph import _configured_model
 
             model = _configured_model()
+            if getattr(model, "streaming", False):
+                model = model.model_copy(update={"streaming": False})
             response = model.invoke(
                 [
                     SystemMessage(content=SUMMARY_SYSTEM_PROMPT),
@@ -384,13 +628,25 @@ class ConversationContextBuilder:
         *,
         summary_updated: bool,
         summary_error_code: str | None,
+        keep_full_tool_turns: int = 1,
     ) -> ConversationContext:
         selected_ids = {group.turn.id for group in recent_groups}
+        full_tool_turn_ids = (
+            {group.turn.id for group in recent_groups[-keep_full_tool_turns:]}
+            if keep_full_tool_turns > 0
+            else set()
+        )
         selected_records = [
             message for message in history.messages if message.turn_id in selected_ids
         ]
         selected_records.sort(key=lambda message: message.sequence)
-        messages = tuple(deserialize_langchain_messages(selected_records))
+        decoded = deserialize_langchain_messages(selected_records)
+        messages = tuple(
+            _compact_historical_tool_message(message)
+            if record.turn_id not in full_tool_turn_ids
+            else message
+            for record, message in zip(selected_records, decoded)
+        )
         return ConversationContext(
             conversation_id=history.conversation.id,
             user_id=history.conversation.user_id,

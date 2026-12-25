@@ -186,6 +186,30 @@ async def get_agent_tools(
     return tools
 
 
+async def confirm_high_value_order_with_confirmation(
+    bearer_token: str, confirmation_id: str
+) -> dict[str, Any]:
+    """Trusted application-only step-up confirmation; never bound to the LLM."""
+    endpoint = os.getenv("TWIGGY_MCP_URL", "http://127.0.0.1:8000/mcp")
+    async with Client(endpoint, auth=BearerAuth(bearer_token)) as client:
+        available_tools = await client.list_tools()
+        if not any(tool.name == "confirm_high_value_order" for tool in available_tools.tools):
+            raise MCPToolCallError("High-value order confirmation is unavailable on the MCP server.")
+        result = await client.call_tool(
+            "confirm_high_value_order", {"confirmation_id": confirmation_id}
+        )
+    if result.is_error:
+        detail = "; ".join(
+            block.text for block in result.content if hasattr(block, "text")
+        )
+        raise MCPToolCallError(detail or "The high-value confirmation was rejected.")
+    if not isinstance(result.structured_content, dict):
+        raise MCPToolCallError("High-value confirmation returned an invalid structured response.")
+    if result.structured_content.get("extra_confirmed") is not True:
+        raise MCPToolCallError("High-value confirmation was not recorded by the backend.")
+    return result.structured_content
+
+
 async def place_order_with_confirmation(
     bearer_token: str, confirmation_id: str
 ) -> dict[str, Any]:

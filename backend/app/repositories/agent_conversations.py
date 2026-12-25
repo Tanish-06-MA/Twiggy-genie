@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Iterable
 from uuid import UUID
 
@@ -102,6 +103,9 @@ class ConfirmationReference:
     order_confirmation_id: int
     confirmation_id: str
     expires_at: datetime
+    subtotal: Decimal = Decimal("0")
+    requires_extra_confirmation: bool = False
+    extra_confirmed: bool = False
 
 
 _ROLE_BY_LANGCHAIN_TYPE = {
@@ -488,7 +492,12 @@ class AgentConversationRepository:
         if confirmation is None:
             return None
         return ConfirmationReference(
-            confirmation.id, confirmation.confirmation_id, confirmation.expires_at
+            confirmation.id,
+            confirmation.confirmation_id,
+            confirmation.expires_at,
+            subtotal=confirmation.subtotal,
+            requires_extra_confirmation=bool(confirmation.requires_extra_confirmation),
+            extra_confirmed=bool(confirmation.extra_confirmed),
         )
 
     def claim_pending_confirmation(
@@ -528,7 +537,12 @@ class AgentConversationRepository:
             self.db.flush()
             return None
         reference = ConfirmationReference(
-            confirmation.id, confirmation.confirmation_id, confirmation.expires_at
+            confirmation.id,
+            confirmation.confirmation_id,
+            confirmation.expires_at,
+            subtotal=confirmation.subtotal,
+            requires_extra_confirmation=bool(confirmation.requires_extra_confirmation),
+            extra_confirmed=bool(confirmation.extra_confirmed),
         )
         conversation.pending_order_confirmation_id = None
         self.db.flush()

@@ -205,7 +205,7 @@ def _restaurant_searches(
                     max_price=diagnostic.get("max_price", call_arguments.get("max_price")),
                     open_now=diagnostic.get("open_now", call_arguments.get("open_now", False)),
                     page=diagnostic.get("page", call_arguments.get("page", 1)),
-                    page_size=diagnostic.get("page_size", call_arguments.get("page_size", 20)),
+                    page_size=diagnostic.get("page_size", call_arguments.get("page_size", 10)),
                     user_diet=diagnostic.get("user_diet"),
                     user_allergen_count=diagnostic.get("user_allergen_count"),
                     filter_counts=(

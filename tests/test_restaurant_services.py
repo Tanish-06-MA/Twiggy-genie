@@ -378,3 +378,39 @@ def test_eta_known_coordinates_includes_prep_and_rounded_travel_time():
 def test_eta_rejects_missing_or_invalid_coordinates(coordinates):
     with pytest.raises(ETAUnavailable, match="coordinates|Latitude|Longitude"):
         calculate_eta_minutes(*coordinates, prep_minutes=10)
+
+
+def test_restaurants_endpoint_defaults_to_page_size_10_and_supports_explicit_pagination():
+    restaurants = [
+        make_restaurant(f"R{i:03d}", dishes=[make_dish(f"D{i:03d}", veg_type="veg")])
+        for i in range(1, 16)
+    ]
+    user = make_user("veg", [])
+    db = SimpleNamespace(scalars=lambda _statement: SimpleNamespace(all=lambda: restaurants))
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    client = TestClient(app)
+    try:
+        default_page = client.get("/api/restaurants")
+        page_two = client.get("/api/restaurants?page=2&page_size=10")
+        explicit_20 = client.get("/api/restaurants?page_size=20")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert default_page.status_code == 200
+    assert default_page.json()["page"] == 1
+    assert default_page.json()["page_size"] == 10
+    assert default_page.json()["total"] == 15
+    assert len(default_page.json()["results"]) == 10
+
+    assert page_two.status_code == 200
+    assert page_two.json()["page"] == 2
+    assert page_two.json()["page_size"] == 10
+    assert page_two.json()["total"] == 15
+    assert [item["id"] for item in page_two.json()["results"]] == [
+        f"R{i:03d}" for i in range(11, 16)
+    ]
+
+    assert explicit_20.status_code == 200
+    assert explicit_20.json()["page_size"] == 20
+    assert len(explicit_20.json()["results"]) == 15

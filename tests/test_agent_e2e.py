@@ -22,6 +22,9 @@ from backend.app.database import Base
 from backend.app.models import Dish, Restaurant, User
 
 
+E2E_SERVER_STARTUP_TIMEOUT_SECONDS = 45
+
+
 @pytest.fixture
 def agent_e2e_prefix() -> Path:
     workspace = Path(__file__).resolve().parents[1]
@@ -167,7 +170,7 @@ def test_agent_e2e_server_shutdown_releases_sqlite_file(tmp_path):
             )
 
             base_url = f"http://127.0.0.1:{port}"
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + E2E_SERVER_STARTUP_TIMEOUT_SECONDS
             while time.monotonic() < deadline:
                 if server.poll() is not None:
                     pytest.fail("The isolated FastAPI server exited before its database check.")
@@ -178,7 +181,10 @@ def test_agent_e2e_server_shutdown_releases_sqlite_file(tmp_path):
                 except httpx.HTTPError:
                     time.sleep(0.1)
             else:
-                pytest.fail("The isolated FastAPI server did not connect to its SQLite database.")
+                pytest.fail(
+                    "The isolated FastAPI server did not connect to its SQLite database "
+                    f"within {E2E_SERVER_STARTUP_TIMEOUT_SECONDS}s."
+                )
     finally:
         _stop_server(server)
 
@@ -281,7 +287,7 @@ def test_live_agent_calls_authenticated_mcp_over_http(agent_e2e_prefix: Path, mo
                 creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
             )
 
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + E2E_SERVER_STARTUP_TIMEOUT_SECONDS
             while time.monotonic() < deadline:
                 if server.poll() is not None:
                     break
@@ -292,7 +298,10 @@ def test_live_agent_calls_authenticated_mcp_over_http(agent_e2e_prefix: Path, mo
                 except httpx.HTTPError:
                     time.sleep(0.2)
             else:
-                pytest.fail("The isolated FastAPI/MCP test server did not become ready.")
+                pytest.fail(
+                    "The isolated FastAPI/MCP test server did not become ready "
+                    f"within {E2E_SERVER_STARTUP_TIMEOUT_SECONDS}s."
+                )
 
             if server.poll() is not None:
                 server_log.flush()

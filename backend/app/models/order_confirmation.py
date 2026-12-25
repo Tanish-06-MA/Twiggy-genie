@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.app.database import Base
@@ -26,6 +26,12 @@ class OrderConfirmation(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
     invalidated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    requires_extra_confirmation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    extra_confirmed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
 
     user = relationship("User")
     cart = relationship("Cart")

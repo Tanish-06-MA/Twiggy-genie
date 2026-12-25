@@ -31,7 +31,7 @@ def get_restaurants(
     open_now: bool = False,
     availability: Literal["any", "open", "closed"] = "any",
     page: Annotated[int, Query(ge=1)] = 1,
-    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 10,
 ) -> RestaurantSearchResponse:
     statement = (
         select(Restaurant)

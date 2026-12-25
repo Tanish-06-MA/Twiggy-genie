@@ -7,20 +7,22 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any
+from typing import Any, NoReturn
 
+from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, ToolException
 from langchain_openai import ChatOpenAI
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
+from pydantic import SecretStr
 
 from backend.app.agent.mcp_client import PreviewReceipt, get_agent_tools
 from backend.app.agent.state import (
     MAX_AGENT_REQUEST_BYTES,
     AgentState,
-    RequestPayloadBudgetError,
     fit_messages_to_payload_budget,
 )
 from backend.app.agent.trace import AgentTrace, build_agent_trace
@@ -28,7 +30,16 @@ from backend.app.agent.trace import AgentTrace, build_agent_trace
 
 logger = logging.getLogger(__name__)
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_OPENROUTER_MODEL = "google/gemma-4-31b-it:free"
+DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+AGENT_RECURSION_LIMIT = 12
+_CART_MUTATION_TOOL_NAMES = frozenset(
+    {"add_to_cart", "update_cart_item", "replace_cart_item"}
+)
+RECURSION_LIMIT_FALLBACK_MESSAGE = (
+    "I couldn't finish this request in a single step without repeating actions. "
+    "Please try asking for one step at a time (for example, check your cart or "
+    "specify the restaurant and dish)."
+)
 
 
 AGENT_SYSTEM_PROMPT = (
@@ -58,7 +69,8 @@ AGENT_SYSTEM_PROMPT = (
     "messages and never invent or repeat a confirmation ID. When an order preview succeeds, "
     "the application will present the authoritative summary and ask the user to confirm. For restaurant "
     "hours questions, call search_restaurants and distinguish its open_hours scheduled daily local-time range "
-    "from is_open, the current status evaluated in Asia/Kolkata. Do not infer opening days or future reopening "
+    "from is_open, the current status evaluated in Asia/Kolkata. Treat any is_open value from an earlier turn as "
+    "non-authoritative; call search_restaurants when current live open/closed status is needed. Do not infer opening days or future reopening "
     "times that the tool does not return. If a named restaurant is not on the returned page, check later pages "
     "before saying it is absent."
 )
@@ -106,9 +118,10 @@ def _configured_model() -> ChatOpenAI:
         raise AgentConfigurationError("Agent configuration is missing: OPENROUTER_API_KEY")
     return ChatOpenAI(
         model=model_name,
-        api_key=api_key,
+        api_key=SecretStr(api_key),
         base_url=OPENROUTER_BASE_URL,
         streaming=True,
+        max_retries=0,
     )
 
 
@@ -125,12 +138,42 @@ _NEGATED_SEARCH_REQUEST = re.compile(
 _RESTAURANT_HOURS_REQUEST = re.compile(
     r"\b(?:what\s+time|when)\b.{0,100}\b(?:open|opens|opening|close|closes|closing|reopen)\b|"
     r"\b(?:opening|closing)\s+hours\b|"
-    r"\b(?:is|are|does)\b.{0,80}\b(?:open|closed|close|reopen)\b",
+    r"\b(?:is|are|does)\b.{0,80}\b(?:open|closed|reopen)\b",
     re.IGNORECASE,
 )
+_NON_RESTAURANT_STATE_QUERY = re.compile(
+    r"\b(?:order|orders|cart|preview|confirmation|account|chat|ticket)\b",
+    re.IGNORECASE,
+)
+_MENTIONS_RESTAURANT = re.compile(r"\brestaurants?\b", re.IGNORECASE)
 _AVAILABILITY_LIST_REQUEST = re.compile(
     r"\b(?:open|closed)\s+restaurants?\b", re.IGNORECASE
 )
+
+
+def _has_recent_uncompacted_search(messages: Sequence[AnyMessage]) -> bool:
+    """True only if the immediately preceding turn has a valid uncompacted search result."""
+    human_indices = [
+        index for index, message in enumerate(messages) if isinstance(message, HumanMessage)
+    ]
+    if len(human_indices) < 2:
+        return False
+    previous_turn_messages = messages[human_indices[-2] + 1 : human_indices[-1]]
+    for message in previous_turn_messages:
+        if (
+            not isinstance(message, ToolMessage)
+            or message.name != "search_restaurants"
+            or message.status == "error"
+        ):
+            continue
+        payload = _search_payload(message)
+        if (
+            payload is not None
+            and isinstance(payload.get("results"), list)
+            and not payload.get("compacted")
+        ):
+            return True
+    return False
 
 
 def requires_restaurant_search(messages: Sequence[AnyMessage]) -> bool:
@@ -146,11 +189,15 @@ def requires_restaurant_search(messages: Sequence[AnyMessage]) -> bool:
         return False
     if _NEGATED_SEARCH_REQUEST.search(text):
         return False
-    return bool(
-        _RESTAURANT_SEARCH_REQUEST.search(text)
-        or _RESTAURANT_HOURS_REQUEST.search(text)
-        or _AVAILABILITY_LIST_REQUEST.search(text)
-    )
+    if _RESTAURANT_SEARCH_REQUEST.search(text) or _AVAILABILITY_LIST_REQUEST.search(text):
+        return True
+    if not _RESTAURANT_HOURS_REQUEST.search(text):
+        return False
+    if _NON_RESTAURANT_STATE_QUERY.search(text) and not _MENTIONS_RESTAURANT.search(text):
+        return False
+    if _has_recent_uncompacted_search(messages):
+        return False
+    return True
 
 
 def requires_restaurant_listing(messages: Sequence[AnyMessage]) -> bool:
@@ -172,6 +219,36 @@ def _successful_search_result(message: ToolMessage) -> bool:
         return False
     payload = _search_payload(message)
     return bool(payload is not None and isinstance(payload.get("results"), list))
+
+
+def _latest_tool_batch(messages: Sequence[AnyMessage]) -> list[ToolMessage]:
+    """Return ToolMessages appended by the most recent ToolNode execution only."""
+    batch: list[ToolMessage] = []
+    for message in reversed(messages):
+        if isinstance(message, ToolMessage):
+            batch.append(message)
+        else:
+            break
+    batch.reverse()
+    return batch
+
+
+def _completed_preview_order_batch(messages: Sequence[AnyMessage]) -> bool:
+    """True when the latest tool batch produced a valid preview with no cart mutation."""
+    batch = _latest_tool_batch(messages)
+    if not batch:
+        return False
+    preview_succeeded = any(
+        message.name == "preview_order" and message.status != "error"
+        for message in batch
+    )
+    if not preview_succeeded:
+        return False
+    mutated_in_same_batch = any(
+        message.name in _CART_MUTATION_TOOL_NAMES and message.status != "error"
+        for message in batch
+    )
+    return not mutated_in_same_batch
 
 
 def build_agent_graph(
@@ -217,7 +294,9 @@ def build_agent_graph(
                 raise RestaurantSearchRequiredError(
                     "The required restaurant search did not run. Please try again."
                 )
-            required_search_call_ids.add(calls[0]["id"])
+            call_id = calls[0].get("id")
+            if isinstance(call_id, str):
+                required_search_call_ids.add(call_id)
             return {"messages": [response]}
 
         def after_required_search_call(state: AgentState) -> str:
@@ -231,6 +310,8 @@ def build_agent_graph(
             return "search_failed"
 
         def after_required_search_tool(state: AgentState) -> str:
+            if _completed_preview_order_batch(state["messages"]):
+                return END
             result = next(
                 (
                     message for message in reversed(state["messages"])
@@ -241,7 +322,7 @@ def build_agent_graph(
             )
             return "assistant" if result and _successful_search_result(result) else "search_failed"
 
-        def reject_missing_search(_state: AgentState) -> None:
+        def reject_missing_search(state: AgentState) -> NoReturn:
             raise RestaurantSearchRequiredError(
                 "The required restaurant search did not return a result. Please try again."
             )
@@ -257,14 +338,19 @@ def build_agent_graph(
         graph.add_conditional_edges(
             "tools",
             after_required_search_tool,
-            {"assistant": "assistant", "search_failed": "search_failed"},
+            {"assistant": "assistant", "search_failed": "search_failed", END: END},
         )
         graph.add_edge("search_failed", END)
         graph.add_conditional_edges("assistant", tools_condition, {"tools": "tools", END: END})
     else:
+        def after_tools(state: AgentState) -> str:
+            if _completed_preview_order_batch(state["messages"]):
+                return END
+            return "assistant"
+
         graph.add_edge(START, "assistant")
         graph.add_conditional_edges("assistant", tools_condition, {"tools": "tools", END: END})
-        graph.add_edge("tools", "assistant")
+        graph.add_conditional_edges("tools", after_tools, {"assistant": "assistant", END: END})
     return graph.compile()
 
 
@@ -305,19 +391,22 @@ def _ground_restaurant_search_response(messages: list[AnyMessage]) -> list[AnyMe
     if not restaurants:
         return messages
 
-    response_index = next(
-        (
-            index for index in range(len(messages) - 1, -1, -1)
-            if isinstance(messages[index], AIMessage)
-            and not messages[index].tool_calls
-            and isinstance(messages[index].content, str)
-        ),
-        None,
-    )
-    if response_index is None:
+    response_index: int | None = None
+    response: AIMessage | None = None
+    response_text = ""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if (
+            isinstance(message, AIMessage)
+            and not message.tool_calls
+            and isinstance(message.content, str)
+        ):
+            response_index = index
+            response = message
+            response_text = message.content
+            break
+    if response_index is None or response is None:
         return messages
-    response = messages[response_index]
-    response_text = response.content
     no_results_claim = re.search(
         r"\b(?:no|zero)\b.{0,100}\b(?:restaurants?|options?|results?)\b|"
         r"\b(?:cannot|can't|couldn't) find\b.{0,100}\b(?:restaurants?|options?)\b",
@@ -393,10 +482,19 @@ async def run_agent_turn(messages: list[AnyMessage], bearer_token: str, *, on_ev
         request_context_filter=fit_for_request,
     )
 
-    callbacks = []
+    callbacks: list[BaseCallbackHandler] = []
     if on_event is not None:
         class StreamEvents(AsyncCallbackHandler):
-            async def on_llm_new_token(self, token, *, chunk=None, **kwargs):
+            async def on_llm_new_token(
+                self,
+                token: str | list[str | dict[str, Any]],
+                *,
+                chunk: Any = None,
+                run_id: Any = None,
+                parent_run_id: Any = None,
+                tags: list[str] | None = None,
+                **kwargs: Any,
+            ) -> None:
                 message = getattr(chunk, "message", None)
                 # Tool-call argument chunks are implementation data, not chat text.
                 if getattr(message, "tool_call_chunks", None) or getattr(message, "tool_calls", None):
@@ -404,18 +502,56 @@ async def run_agent_turn(messages: list[AnyMessage], bearer_token: str, *, on_ev
                 if isinstance(token, str) and token:
                     await on_event({"type": "delta", "text": token})
 
-            async def on_tool_start(self, serialized, input_str, *, name=None, **kwargs):
+            async def on_tool_start(
+                self,
+                serialized: dict[str, Any],
+                input_str: str,
+                *,
+                name: str | None = None,
+                run_id: Any = None,
+                parent_run_id: Any = None,
+                tags: list[str] | None = None,
+                metadata: dict[str, Any] | None = None,
+                inputs: dict[str, Any] | None = None,
+                **kwargs: Any,
+            ) -> None:
                 await on_event({"type": "tool_start", "tool": name or serialized.get("name", "tool")})
 
-            async def on_tool_end(self, output, *, name=None, **kwargs):
+            async def on_tool_end(
+                self,
+                output: Any,
+                *,
+                name: str | None = None,
+                run_id: Any = None,
+                parent_run_id: Any = None,
+                tags: list[str] | None = None,
+                **kwargs: Any,
+            ) -> None:
                 await on_event({"type": "tool_end", "tool": name or "tool"})
 
         callbacks.append(StreamEvents())
+    config: RunnableConfig = {"recursion_limit": AGENT_RECURSION_LIMIT}
+    if callbacks:
+        config["callbacks"] = callbacks
     try:
-        if callbacks:
-            result = await graph.ainvoke({"messages": messages}, config={"callbacks": callbacks})
-        else:
-            result = await graph.ainvoke({"messages": messages})
+        result = await graph.ainvoke({"messages": messages}, config=config)
+    except GraphRecursionError:
+        elapsed_ms = (perf_counter() - started_at) * 1000
+        logger.warning(
+            "Agent turn reached LangGraph recursion limit (limit=%d)",
+            AGENT_RECURSION_LIMIT,
+        )
+        fallback_message = AIMessage(content=RECURSION_LIMIT_FALLBACK_MESSAGE)
+        trace = build_agent_trace(
+            [fallback_message],
+            elapsed_ms,
+            restaurant_search_diagnostics=restaurant_search_diagnostics,
+        )
+        return AgentRun(
+            messages=[*messages, fallback_message],
+            trace=trace,
+            preview_receipt=None,
+        )
     except Exception as exc:
         if getattr(exc, "status_code", None) == 413:
             logger.warning(

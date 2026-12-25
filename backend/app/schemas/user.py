@@ -69,6 +69,7 @@ class EvaluationUserResponse(BaseModel):
 
 
 class EvaluationTokenResponse(BaseModel):
+    token: str
     access_token: str
     token_type: str = "bearer"
     expires_in: int

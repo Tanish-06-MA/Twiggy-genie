@@ -186,3 +186,60 @@ def test_cart_endpoints_require_authentication(cart_api):
     app.dependency_overrides.pop(get_current_user)
     response = client.get("/api/cart")
     assert response.status_code == 401
+
+
+def test_exact_budget_boundary_allows_equal_and_rejects_plus_one(cart_api):
+    client, _ = cart_api
+    db = next(app.dependency_overrides[get_db]())
+    try:
+        user = db.get(User, 1)
+        user.budget = Decimal("200")
+        db.commit()
+    finally:
+        db.close()
+
+    # D001 is price 100 -> qty 2 equals exact budget 200 (must succeed).
+    exact = client.post("/api/cart/items", json={"dish_id": "D001", "quantity": 2})
+    assert exact.status_code == 200
+    assert Decimal(exact.json()["subtotal"]) == Decimal("200")
+
+    # Lower budget by 1 -> subtotal 200 == budget + 1 (must fail on update).
+    db = next(app.dependency_overrides[get_db]())
+    try:
+        user = db.get(User, 1)
+        user.budget = Decimal("199")
+        db.commit()
+    finally:
+        db.close()
+    over_by_one = client.patch("/api/cart/items/D001", json={"quantity": 2})
+    assert over_by_one.status_code == 422
+    assert "budget" in over_by_one.json()["detail"].lower()
+
+
+def test_cart_update_rejects_closed_restaurant_and_new_allergen(cart_api):
+    client, _ = cart_api
+    assert client.post("/api/cart/items", json={"dish_id": "D001", "quantity": 1}).status_code == 200
+
+    # Restaurant closes after item was added.
+    db = next(app.dependency_overrides[get_db]())
+    try:
+        db.get(Restaurant, "R001").is_open = False
+        db.commit()
+    finally:
+        db.close()
+    closed_update = client.patch("/api/cart/items/D001", json={"quantity": 2})
+    assert closed_update.status_code == 422
+    assert "closed" in closed_update.json()["detail"].lower()
+
+    # Reopen restaurant and add D001's allergen ("dairy") to the user profile.
+    db = next(app.dependency_overrides[get_db]())
+    try:
+        db.get(Restaurant, "R001").is_open = True
+        db.get(User, 1).allergens = ["dairy"]
+        db.commit()
+    finally:
+        db.close()
+    allergen_update = client.patch("/api/cart/items/D001", json={"quantity": 2})
+    assert allergen_update.status_code == 422
+    assert "allergen" in allergen_update.json()["detail"].lower()
+    assert client.get("/api/cart").json()["items"][0]["quantity"] == 1
