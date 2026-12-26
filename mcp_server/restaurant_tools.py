@@ -40,13 +40,10 @@ def register_restaurant_tools(server) -> None:
     @server.tool(
         name="search_restaurants",
         description=(
-            "Search restaurants using catalog filters and the authenticated user's dietary and allergen restrictions. "
-            "The cuisine argument is for cuisine categories such as South Indian, North Indian, Chinese, or Biryani; "
-            "dietary labels such as vegetarian, veg, non-veg, eggetarian, and Jain are treated as stricter dish filters "
-            "in addition to the authenticated user's saved restrictions. Each result includes open_hours as the "
-            "scheduled daily local-time range and is_open as the current status evaluated in Asia/Kolkata. "
-            "Use availability='any' when the user does not specify whether restaurants should be open or closed, "
-            "availability='open' for open restaurants only, and availability='closed' for closed restaurants only."
+            "Search restaurants under the user's saved diet/allergen rules. cuisine accepts cuisines or "
+            "stricter dietary labels (veg, non-veg, eggetarian, Jain). Returns open_hours (daily schedule) "
+            "and is_open (live Asia/Kolkata status). Use availability='any' unless asked for "
+            "availability='open' or availability='closed'."
         ),
         structured_output=True,
     )

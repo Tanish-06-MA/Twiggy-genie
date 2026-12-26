@@ -1,4 +1,4 @@
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')
+const API_BASE_URL = (import.meta.env?.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')
 
 function apiUrl(path) {
   if (/^https?:\/\//i.test(path)) return path
@@ -87,6 +87,14 @@ export async function apiRequest(path, { method = 'GET', body, token, signal } =
   return response.json()
 }
 
+export async function updateProfile(payload, token) {
+  return apiRequest('/api/auth/me', {
+    method: 'PATCH',
+    body: payload,
+    token,
+  })
+}
+
 export async function clearCart(token) {
   return apiRequest('/api/cart', { method: 'DELETE', token })
 }
@@ -98,6 +106,41 @@ export async function fetchOrderStatus(orderId, token, signal) {
 export async function cancelOrderRequest(orderId, token) {
   return apiRequest(`/api/orders/${encodeURIComponent(orderId)}/cancel`, {
     method: 'POST',
+    token,
+  })
+}
+
+export async function listConversations(token, { limit = 50, offset = 0, signal } = {}) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  return apiRequest(`/api/conversations?${params.toString()}`, { token, signal })
+}
+
+export async function createConversation(token, { title } = {}) {
+  return apiRequest('/api/conversations', {
+    method: 'POST',
+    token,
+    ...(title !== undefined ? { body: { title } } : {}),
+  })
+}
+
+export async function getConversation(conversationId, token, signal) {
+  return apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+    token,
+    signal,
+  })
+}
+
+export async function renameConversation(conversationId, title, token) {
+  return apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+    method: 'PATCH',
+    body: { title },
+    token,
+  })
+}
+
+export async function deleteConversation(conversationId, token) {
+  return apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+    method: 'DELETE',
     token,
   })
 }

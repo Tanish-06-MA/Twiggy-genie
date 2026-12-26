@@ -384,7 +384,7 @@ def test_baseline_fresh_database_creates_all_application_tables(tmp_path, monkey
     engine = create_engine(database_url)
     expected = set(Base.metadata.tables) | {"alembic_version"}
     assert set(inspect(engine).get_table_names()) >= expected
-    assert _version_rows(engine) == ["20261226_02"]
+    assert _version_rows(engine) == ["20261226_03"]
     engine.dispose()
 
 
@@ -505,7 +505,7 @@ def test_baseline_ignores_generated_constraint_and_index_names(tmp_path, monkeyp
 
     _upgrade(database_url, monkeypatch)
 
-    assert _version_rows(engine) == ["20261226_02"]
+    assert _version_rows(engine) == ["20261226_03"]
     assert set(inspect(engine).get_table_names()) >= set(Base.metadata.tables)
     engine.dispose()
 

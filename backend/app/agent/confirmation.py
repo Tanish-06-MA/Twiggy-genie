@@ -60,12 +60,25 @@ def _normalize(message: str) -> str:
     return " ".join(message.split())
 
 
+_NON_CONFIRMATION_ACTION_RE = re.compile(
+    r"\b(?:remove|delete|clear|empty|reduce|decrease|lower|increase|update|change|set|"
+    r"swap|replace|add|make it|quantity|qty|history|usual|track|view cart|show cart)\b"
+)
+
+
 def classify_confirmation(message: str) -> ConfirmationIntent:
     normalized = _normalize(message)
     if normalized in _YES_PHRASES:
         return ConfirmationIntent.YES
     if normalized in _NO_PHRASES:
         return ConfirmationIntent.NO
+    # Allow explicit cart/discovery requests prefixed with no/ok/sure (e.g. "No, reduce
+    # quantity to 2") to route to the agent instead of returning a preview message.
+    # Leading yes/yeah/yep intentionally stay AMBIGUOUS so placement cannot be tricked.
+    if re.match(r"^(?:no|nope|ok|okay|sure)\b", normalized) and _NON_CONFIRMATION_ACTION_RE.search(
+        normalized
+    ):
+        return ConfirmationIntent.OTHER
     if normalized in _AMBIGUOUS_PHRASES or re.match(
         r"^(yes|yeah|yep|no|nope)\b", normalized
     ):

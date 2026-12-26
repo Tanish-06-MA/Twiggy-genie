@@ -19,10 +19,23 @@ AGENT_TOOL_NAMES = frozenset(
         "add_to_cart",
         "update_cart_item",
         "replace_cart_item",
+        "remove_cart_item",
+        "clear_cart",
         "view_cart",
         "preview_order",
+        "list_order_history",
+        "get_usual_order",
         "track_order",
         "cancel_order",
+    }
+)
+_CART_MUTATION_TOOLS = frozenset(
+    {
+        "add_to_cart",
+        "update_cart_item",
+        "replace_cart_item",
+        "remove_cart_item",
+        "clear_cart",
     }
 )
 
@@ -163,10 +176,10 @@ async def get_agent_tools(
                     if on_preview is not None:
                         on_preview(receipt)
                     return receipt.summary
-                if _tool_name in {"add_to_cart", "update_cart_item", "replace_cart_item"} and on_cart_mutation is not None:
+                if _tool_name in _CART_MUTATION_TOOLS and on_cart_mutation is not None:
                     on_cart_mutation()
                 return structured_content
-            if _tool_name in {"add_to_cart", "update_cart_item", "replace_cart_item"} and on_cart_mutation is not None:
+            if _tool_name in _CART_MUTATION_TOOLS and on_cart_mutation is not None:
                 on_cart_mutation()
             return "\n".join(
                 block.text for block in result.content if hasattr(block, "text")

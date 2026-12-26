@@ -47,7 +47,12 @@ def _get_or_create_cart(db: Session, user: User, restaurant: Restaurant) -> Cart
 
 
 def authoritative_user_for_update(db: Session, user: User) -> User:
-    authoritative = db.scalar(select(User).where(User.id == user.id).with_for_update())
+    authoritative = db.scalar(
+        select(User)
+        .where(User.id == user.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if authoritative is None or not authoritative.is_active:
         raise CartError(401, "Could not validate credentials.")
     return authoritative
@@ -80,7 +85,11 @@ def validated_cart_snapshot(db: Session, user: User) -> tuple[User, Cart, Decima
     lines: list[dict] = []
     subtotal = Decimal("0")
     for item in cart.items:
-        dish = db.scalar(select(Dish).where(Dish.id == item.dish_id))
+        dish = db.scalar(
+            select(Dish)
+            .where(Dish.id == item.dish_id)
+            .execution_options(populate_existing=True)
+        )
         if dish is None or dish.restaurant_id != restaurant.id:
             raise CartError(409, "A cart item no longer belongs to the cart restaurant.")
         try:

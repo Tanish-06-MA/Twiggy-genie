@@ -11,8 +11,10 @@ from backend.app.models.agent_turn import AgentTurnStatus
 from backend.app.repositories.agent_conversations import (
     AgentConversationRepository,
     ConfirmationReference,
+    ConversationDetailRecord,
     ConversationHistory,
     ConversationRecord,
+    ConversationSummaryRecord,
     MessageRecord,
     PersistenceConflict,
     TurnRecord,
@@ -50,8 +52,53 @@ class AgentConversationPersistenceService:
         with self._session_factory() as db:
             return operation(AgentConversationRepository(db))
 
-    def create_conversation(self, user_id: int) -> ConversationRecord:
-        return self._write(lambda repository: repository.create_conversation(user_id))
+    def create_conversation(
+        self, user_id: int, title: str | None = None
+    ) -> ConversationRecord:
+        return self._write(
+            lambda repository: repository.create_conversation(user_id, title=title)
+        )
+
+    def list_conversations(
+        self, user_id: int, limit: int = 30, offset: int = 0
+    ) -> tuple[list[ConversationSummaryRecord], int]:
+        return self._read(
+            lambda repository: repository.list_conversations(
+                user_id, limit=limit, offset=offset
+            )
+        )
+
+    def get_conversation_summary(
+        self, conversation_id: UUID, user_id: int
+    ) -> ConversationSummaryRecord:
+        return self._read(
+            lambda repository: repository.get_conversation_summary(
+                conversation_id, user_id
+            )
+        )
+
+    def get_conversation_detail(
+        self, conversation_id: UUID, user_id: int
+    ) -> ConversationDetailRecord:
+        return self._read(
+            lambda repository: repository.get_conversation_detail(
+                conversation_id, user_id
+            )
+        )
+
+    def rename_conversation(
+        self, conversation_id: UUID, user_id: int, title: str
+    ) -> ConversationSummaryRecord:
+        return self._write(
+            lambda repository: repository.rename_conversation(
+                conversation_id, user_id, title
+            )
+        )
+
+    def delete_conversation(self, conversation_id: UUID, user_id: int) -> None:
+        self._write(
+            lambda repository: repository.delete_conversation(conversation_id, user_id)
+        )
 
     def get_conversation(self, conversation_id: UUID, user_id: int) -> ConversationRecord:
         return self._read(

@@ -10,7 +10,9 @@ from backend.app.services.cart_service import (
     CartError,
     add_item,
     cart_response,
+    clear_cart as clear_cart_service,
     get_cart,
+    remove_item,
     replace_item,
     update_item,
 )
@@ -96,5 +98,45 @@ def register_cart_tools(server) -> None:
             except CartError as exc:
                 raise ToolError(exc.detail) from None
             return CartResponse.model_validate(cart_response(cart, user))
+        finally:
+            db.close()
+
+    @server.tool(
+        name="remove_cart_item",
+        description="Remove one dish from the authenticated user's cart; never use update_cart_item with quantity 0.",
+        structured_output=True,
+    )
+    def remove_cart_item(
+        dish_id: Annotated[str, Field(min_length=1, max_length=10)],
+    ) -> CartResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                cart = remove_item(db, user, dish_id)
+            except CartError as exc:
+                raise ToolError(exc.detail) from None
+            return CartResponse.model_validate(cart_response(cart, user))
+        finally:
+            db.close()
+
+    @server.tool(
+        name="clear_cart",
+        description="Clear the authenticated user's entire cart and invalidate pending order previews.",
+        structured_output=True,
+    )
+    def clear_cart() -> CartResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                clear_cart_service(db, user)
+            except CartError as exc:
+                raise ToolError(exc.detail) from None
+            return CartResponse.model_validate(cart_response(None, user))
         finally:
             db.close()

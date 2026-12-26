@@ -31,3 +31,7 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+.eval-run-836ec1e5ac0844638c44194ae1f288e4.log
+eval_results.json
+graph-diff.txt

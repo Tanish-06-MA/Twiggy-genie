@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 import re
-from typing import Iterable
+from typing import Iterable, Literal
 
 from backend.app.models.dish import Dish
 from backend.app.models.user import User
@@ -41,6 +41,15 @@ def _dish_allergens(value: str | Iterable[str] | None) -> set[str]:
     return {_normalized_allergen(item) for item in values if isinstance(item, str) and item.strip()}
 
 
+def dish_allergen_metadata_status(dish: Dish) -> Literal["listed", "unknown"]:
+    """Report whether structured allergen metadata exists on a dish.
+
+    An empty/null allergens field is unknown metadata — callers must not
+    present it as guaranteed allergen-free or safe from cross-contact.
+    """
+    return "listed" if _dish_allergens(dish.allergens) else "unknown"
+
+
 def validate_dish_for_user(user: User, dish: Dish) -> None:
     """Raise GuardrailViolation when a database dish violates a user's preferences.
 
@@ -57,8 +66,8 @@ def validate_dish_for_user(user: User, dish: Dish) -> None:
 
     if diet == "veg" and dish_type != "veg":
         raise GuardrailViolation("diet_mismatch", "Dish does not meet the vegetarian preference.")
-    if diet == "jain" and not dish.jain_friendly:
-        raise GuardrailViolation("diet_mismatch", "Dish is not marked Jain-friendly.")
+    if diet == "jain" and (dish_type != "veg" or not dish.jain_friendly):
+        raise GuardrailViolation("diet_mismatch", "Dish is not Jain-friendly.")
     if diet == "eggetarian" and dish_type not in {"veg", "egg"}:
         raise GuardrailViolation("diet_mismatch", "Dish does not meet the eggetarian preference.")
 

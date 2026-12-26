@@ -8,6 +8,7 @@ import {
   CONVERSATION_KEY,
   TOKEN_KEY,
 } from './lib/session.js'
+import { userConversationKey } from './lib/conversations.js'
 
 const EMPTY_FORM = {
   name: '',
@@ -131,9 +132,17 @@ function App() {
   }
 
   const signOut = useCallback((message = '') => {
+    setProfile((currentProfile) => {
+      if (currentProfile?.id !== undefined) {
+        sessionStorage.removeItem(userConversationKey(currentProfile.id))
+      }
+      return null
+    })
     sessionStorage.removeItem(TOKEN_KEY)
+    sessionStorage.removeItem(CONVERSATION_KEY)
+    sessionStorage.removeItem(CHAT_MESSAGES_KEY)
+    sessionStorage.removeItem(ACCOUNT_EMAIL_KEY)
     setToken(null)
-    setProfile(null)
     setForm(EMPTY_FORM)
     setMode('login')
     setError('')
@@ -141,7 +150,15 @@ function App() {
   }, [])
 
   if (!checkingSession && profile && token) {
-    return <ChatScreen onSignOut={signOut} profile={profile} token={token} />
+    return (
+      <ChatScreen
+        key={profile.id}
+        onProfileUpdated={setProfile}
+        onSignOut={signOut}
+        profile={profile}
+        token={token}
+      />
+    )
   }
 
   return (

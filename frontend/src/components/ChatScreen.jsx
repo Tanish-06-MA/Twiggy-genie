@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   Flame,
+  History,
   MapPin,
   Search,
   SendHorizontal,
@@ -12,7 +13,25 @@ import {
   SquarePen,
   UtensilsCrossed,
 } from 'lucide-react'
-import { ApiError, apiRequest, clearCart as clearCartApi, streamAgentChat } from '../lib/api.js'
+import {
+  ApiError,
+  apiRequest,
+  clearCart as clearCartApi,
+  createConversation as createConversationApi,
+  deleteConversation as deleteConversationApi,
+  getConversation as getConversationApi,
+  listConversations as listConversationsApi,
+  renameConversation as renameConversationApi,
+  streamAgentChat,
+} from '../lib/api.js'
+import {
+  createViewGuard,
+  mapServerMessages,
+  removeConversation,
+  sortConversations,
+  upsertConversation,
+  userConversationKey,
+} from '../lib/conversations.js'
 import {
   CHAT_MESSAGES_KEY,
   CONVERSATION_KEY,
@@ -20,23 +39,11 @@ import {
   formatDietLabel,
   formatMoney,
   greetingForHour,
-  readStoredJson,
-  writeStoredJson,
 } from '../lib/session.js'
 import AccountModal from './AccountModal.jsx'
 import CartPanel from './CartPanel.jsx'
 import ChatMessage, { PREVIEW_CONFIRMATION_TEXT } from './ChatMessage.jsx'
-
-function loadInitialMessages() {
-  const saved = readStoredJson(CHAT_MESSAGES_KEY, [])
-  if (!Array.isArray(saved)) return []
-  return saved.map((message) => ({
-    ...message,
-    id: message.id ?? crypto.randomUUID(),
-    streaming: false,
-    tools: [],
-  }))
-}
+import ConversationSidebar from './ConversationSidebar.jsx'
 
 function normalizeToolsList(rawTools) {
   if (!Array.isArray(rawTools)) return []
@@ -192,7 +199,7 @@ function EmptyConcierge({ profile, budget, onStarter }) {
   )
 }
 
-function ChatScreen({ profile, token, onSignOut }) {
+function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
   const [cart, setCart] = useState({
     cart_id: null,
     restaurant: null,
@@ -206,10 +213,16 @@ function ChatScreen({ profile, token, onSignOut }) {
   const [clearingCart, setClearingCart] = useState(false)
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false)
 
-  const [messages, setMessages] = useState(loadInitialMessages)
-  const [conversationId, setConversationId] = useState(() =>
-    sessionStorage.getItem(CONVERSATION_KEY),
-  )
+  const storageKey = useMemo(() => userConversationKey(profile?.id), [profile?.id])
+  const [conversations, setConversations] = useState([])
+  const [conversationsLoading, setConversationsLoading] = useState(true)
+  const [conversationsError, setConversationsError] = useState('')
+  const [creatingConversation, setCreatingConversation] = useState(false)
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false)
+
+  const [messages, setMessages] = useState([])
+  const [messagesLoading, setMessagesLoading] = useState(false)
+  const [conversationId, setConversationId] = useState(null)
   const [busy, setBusy] = useState(false)
   const [accountOpen, setAccountOpen] = useState(false)
   const [requestError, setRequestError] = useState('')
@@ -220,8 +233,11 @@ function ChatScreen({ profile, token, onSignOut }) {
   const conversationIdRef = useRef(conversationId)
   const busyRef = useRef(busy)
   const abortRef = useRef(null)
+  const detailAbortRef = useRef(null)
+  const mountedRef = useRef(true)
+  const viewGuardRef = useRef(createViewGuard())
   const stickToBottomRef = useRef(true)
-  const deltaBufferRef = useRef({ assistantId: null, text: '' })
+  const deltaBufferRef = useRef({ assistantId: null, text: '', viewToken: 0 })
   const rafRef = useRef(null)
 
   useEffect(() => {
@@ -236,20 +252,30 @@ function ChatScreen({ profile, token, onSignOut }) {
     busyRef.current = busy
   }, [busy])
 
-  const persistMessages = useCallback((nextMessages) => {
-    const clean = nextMessages.map((msg) => ({
-      id: msg.id,
-      role: msg.role,
-      text: msg.text,
-      createdAt: msg.createdAt,
-      ...(msg.trace ? { trace: msg.trace } : {}),
-      ...(msg.confirmable ? { confirmable: true } : {}),
-      ...(msg.orderResult ? { orderResult: msg.orderResult } : {}),
-      ...(msg.failed ? { failed: true } : {}),
-      ...(msg.clientRequestId ? { clientRequestId: msg.clientRequestId } : {}),
-      ...(msg.userMessageId ? { userMessageId: msg.userMessageId } : {}),
-    }))
-    writeStoredJson(CHAT_MESSAGES_KEY, clean)
+  const saveActiveConversationId = useCallback(
+    (nextId) => {
+      if (nextId) {
+        sessionStorage.setItem(storageKey, nextId)
+        sessionStorage.setItem(CONVERSATION_KEY, nextId)
+      } else {
+        sessionStorage.removeItem(storageKey)
+        sessionStorage.removeItem(CONVERSATION_KEY)
+      }
+      sessionStorage.removeItem(CHAT_MESSAGES_KEY)
+    },
+    [storageKey],
+  )
+
+  const cancelPendingActivity = useCallback(() => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    detailAbortRef.current?.abort()
+    detailAbortRef.current = null
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    deltaBufferRef.current = { assistantId: null, text: '', viewToken: viewGuardRef.current.current() }
   }, [])
 
   const scrollToBottom = useCallback((behavior = 'auto') => {
@@ -273,6 +299,10 @@ function ChatScreen({ profile, token, onSignOut }) {
     rafRef.current = null
     const buffered = deltaBufferRef.current
     if (!buffered.assistantId || !buffered.text) return
+    if (!viewGuardRef.current.isCurrent(buffered.viewToken)) {
+      buffered.text = ''
+      return
+    }
     const targetId = buffered.assistantId
     const chunk = buffered.text
     buffered.text = ''
@@ -289,9 +319,14 @@ function ChatScreen({ profile, token, onSignOut }) {
   }, [scrollToBottom])
 
   const enqueueDelta = useCallback(
-    (assistantId, chunk) => {
-      if (deltaBufferRef.current.assistantId !== assistantId) {
+    (assistantId, chunk, viewToken) => {
+      if (!viewGuardRef.current.isCurrent(viewToken)) return
+      if (
+        deltaBufferRef.current.assistantId !== assistantId ||
+        deltaBufferRef.current.viewToken !== viewToken
+      ) {
         deltaBufferRef.current.assistantId = assistantId
+        deltaBufferRef.current.viewToken = viewToken
         deltaBufferRef.current.text = chunk
       } else {
         deltaBufferRef.current.text += chunk
@@ -303,10 +338,15 @@ function ChatScreen({ profile, token, onSignOut }) {
     [flushBufferedDeltas],
   )
 
-  // Clean up SSE stream and RAF on unmount.
+  // Clean up SSE streams, detail fetches, and RAF on unmount.
   useEffect(() => {
+    const viewGuard = viewGuardRef.current
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
+      viewGuard.next()
       abortRef.current?.abort()
+      detailAbortRef.current?.abort()
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
     }
   }, [])
@@ -314,6 +354,125 @@ function ChatScreen({ profile, token, onSignOut }) {
   const handleUnauthorized = useCallback(() => {
     onSignOut('Your session expired. Please log in again.')
   }, [onSignOut])
+
+  const refreshConversations = useCallback(
+    async ({ showLoading = false } = {}) => {
+      if (showLoading) setConversationsLoading(true)
+      try {
+        const data = await listConversationsApi(token)
+        if (!mountedRef.current) return null
+        const items = sortConversations(data?.conversations ?? [])
+        setConversations(items)
+        setConversationsError('')
+        return items
+      } catch (error) {
+        if (!mountedRef.current) return null
+        if (error instanceof ApiError && error.status === 401) {
+          handleUnauthorized()
+        } else {
+          setConversationsError(error.message || 'Could not load chat history.')
+        }
+        return null
+      } finally {
+        if (mountedRef.current) setConversationsLoading(false)
+      }
+    },
+    [handleUnauthorized, token],
+  )
+
+  const openConversation = useCallback(
+    async (targetId, { skipGuardAdvance = false } = {}) => {
+      if (!targetId) return
+      const viewToken = skipGuardAdvance
+        ? viewGuardRef.current.current()
+        : viewGuardRef.current.next()
+      cancelPendingActivity()
+      const controller = new AbortController()
+      detailAbortRef.current = controller
+
+      setBusy(false)
+      setRequestError('')
+      setShowJumpButton(false)
+      setConversationId(targetId)
+      saveActiveConversationId(targetId)
+      setMessages([])
+      setMessagesLoading(true)
+
+      try {
+        const detail = await getConversationApi(targetId, token, controller.signal)
+        if (!mountedRef.current || !viewGuardRef.current.isCurrent(viewToken)) return
+        setMessages(mapServerMessages(detail?.messages))
+        if (detail?.id) {
+          const summary = {
+            id: detail.id,
+            title: detail.title,
+            custom_title: detail.custom_title ?? null,
+            created_at: detail.created_at,
+            updated_at: detail.updated_at,
+            last_activity_at: detail.last_activity_at ?? detail.updated_at,
+            message_count: detail.message_count ?? 0,
+            has_pending_confirmation: Boolean(detail.has_pending_confirmation),
+            has_summary: Boolean(detail.has_summary),
+          }
+          setConversations((current) => upsertConversation(current, summary))
+        }
+        stickToBottomRef.current = true
+      } catch (error) {
+        if (error?.name === 'AbortError') return
+        if (!mountedRef.current || !viewGuardRef.current.isCurrent(viewToken)) return
+        if (error instanceof ApiError && error.status === 401) {
+          handleUnauthorized()
+        } else if (error instanceof ApiError && error.status === 404) {
+          setConversations((current) => removeConversation(current, targetId))
+          setConversationId(null)
+          saveActiveConversationId(null)
+          setMessages([])
+          setRequestError('That conversation is no longer available.')
+        } else {
+          setRequestError(error.message || 'Could not open that conversation.')
+        }
+      } finally {
+        if (detailAbortRef.current === controller) detailAbortRef.current = null
+        if (mountedRef.current && viewGuardRef.current.isCurrent(viewToken)) {
+          setMessagesLoading(false)
+        }
+      }
+    },
+    [cancelPendingActivity, handleUnauthorized, saveActiveConversationId, token],
+  )
+
+  // Initial load: fetch authenticated user's conversations and restore their
+  // saved active chat strictly from the backend.
+  useEffect(() => {
+    let active = true
+    const storedId = sessionStorage.getItem(storageKey)
+    listConversationsApi(token)
+      .then((data) => {
+        if (!active) return
+        const items = sortConversations(data?.conversations ?? [])
+        setConversations(items)
+        setConversationsError('')
+        setConversationsLoading(false)
+        const restored = storedId && items.find((item) => item.id === storedId)
+        if (restored) {
+          openConversation(restored.id)
+        } else if (storedId) {
+          saveActiveConversationId(null)
+        }
+      })
+      .catch((error) => {
+        if (!active) return
+        if (error instanceof ApiError && error.status === 401) {
+          handleUnauthorized()
+        } else {
+          setConversationsError(error.message || 'Could not load chat history.')
+        }
+        setConversationsLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [handleUnauthorized, openConversation, saveActiveConversationId, storageKey, token])
 
   const refreshCart = useCallback(async () => {
     try {
@@ -370,8 +529,8 @@ function ChatScreen({ profile, token, onSignOut }) {
       cancelAnimationFrame(rafRef.current)
       flushBufferedDeltas()
     }
-    setMessages((current) => {
-      const next = current.map((item) =>
+    setMessages((current) =>
+      current.map((item) =>
         item.streaming
           ? {
               ...item,
@@ -380,35 +539,108 @@ function ChatScreen({ profile, token, onSignOut }) {
               tools: [],
             }
           : item,
-      )
-      persistMessages(next)
-      return next
-    })
+      ),
+    )
     setBusy(false)
-  }, [flushBufferedDeltas, persistMessages])
+    refreshConversations()
+  }, [flushBufferedDeltas, refreshConversations])
 
-  const resetConversation = useCallback(() => {
-    abortRef.current?.abort()
-    abortRef.current = null
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current)
-      rafRef.current = null
-    }
-    deltaBufferRef.current = { assistantId: null, text: '' }
+  const startNewChat = useCallback(async () => {
+    const viewToken = viewGuardRef.current.next()
+    cancelPendingActivity()
     setConversationId(null)
+    saveActiveConversationId(null)
+    setMessages([])
+    setMessagesLoading(false)
     setRequestError('')
     setBusy(false)
     setShowJumpButton(false)
-    sessionStorage.removeItem(CONVERSATION_KEY)
-    setMessages([])
-    persistMessages([])
-  }, [persistMessages])
+
+    setCreatingConversation(true)
+    try {
+      const created = await createConversationApi(token)
+      if (!mountedRef.current) return
+      setConversations((current) => upsertConversation(current, created))
+      if (
+        viewGuardRef.current.isCurrent(viewToken) &&
+        created?.id &&
+        !conversationIdRef.current &&
+        !busyRef.current
+      ) {
+        setConversationId(created.id)
+        saveActiveConversationId(created.id)
+      }
+    } catch (error) {
+      if (!mountedRef.current) return
+      if (error instanceof ApiError && error.status === 401) {
+        handleUnauthorized()
+      } else if (viewGuardRef.current.isCurrent(viewToken)) {
+        // Sending a message will still lazily create a conversation on the server.
+        setRequestError(error.message || 'Could not create a new chat yet.')
+      }
+    } finally {
+      if (mountedRef.current) setCreatingConversation(false)
+    }
+  }, [cancelPendingActivity, handleUnauthorized, saveActiveConversationId, token])
+
+  const handleSelectConversation = useCallback(
+    (targetId) => {
+      if (!targetId) return
+      if (targetId === conversationIdRef.current && !messagesLoading) return
+      openConversation(targetId)
+    },
+    [messagesLoading, openConversation],
+  )
+
+  const handleRenameConversation = useCallback(
+    async (targetId, nextTitle) => {
+      try {
+        const updated = await renameConversationApi(targetId, nextTitle, token)
+        if (!mountedRef.current) return
+        setConversations((current) => upsertConversation(current, updated))
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          handleUnauthorized()
+        }
+        throw error
+      }
+    },
+    [handleUnauthorized, token],
+  )
+
+  const handleDeleteConversation = useCallback(
+    async (targetId) => {
+      try {
+        await deleteConversationApi(targetId, token)
+        if (!mountedRef.current) return
+        setConversations((current) => removeConversation(current, targetId))
+        if (conversationIdRef.current === targetId) {
+          viewGuardRef.current.next()
+          cancelPendingActivity()
+          setConversationId(null)
+          saveActiveConversationId(null)
+          setMessages([])
+          setMessagesLoading(false)
+          setBusy(false)
+          setRequestError('')
+          setShowJumpButton(false)
+        }
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          handleUnauthorized()
+        }
+        throw error
+      }
+    },
+    [cancelPendingActivity, handleUnauthorized, saveActiveConversationId, token],
+  )
 
   const sendMessage = useCallback(
     async (rawMessage, clientRequestId = crypto.randomUUID(), retryMessage = null) => {
       const message = rawMessage.trim()
-      if (!message || busyRef.current) return
+      if (!message || busyRef.current || messagesLoading) return
 
+      const capturedViewToken = viewGuardRef.current.current()
       setBusy(true)
       setRequestError('')
       stickToBottomRef.current = true
@@ -420,8 +652,8 @@ function ChatScreen({ profile, token, onSignOut }) {
       const assistantId = retryMessage?.id ?? crypto.randomUUID()
       const activeConversationId = conversationIdRef.current
 
-      setMessages((current) => {
-        const next = retryMessage
+      setMessages((current) =>
+        retryMessage
           ? current.map((item) =>
               item.id === assistantId
                 ? { ...item, text: '', tools: [], streaming: true, failed: false }
@@ -440,10 +672,11 @@ function ChatScreen({ profile, token, onSignOut }) {
                 clientRequestId,
                 userMessageId: userId,
               },
-            ]
-        persistMessages(next)
-        return next
-      })
+            ],
+      )
+
+      const isActive = () =>
+        mountedRef.current && viewGuardRef.current.isCurrent(capturedViewToken)
 
       try {
         await streamAgentChat({
@@ -455,13 +688,14 @@ function ChatScreen({ profile, token, onSignOut }) {
             ...(activeConversationId ? { conversation_id: activeConversationId } : {}),
           },
           onEvent: (event) => {
+            if (!isActive()) return
             if (event.type === 'started') {
               if (event.conversation_id) {
                 setConversationId(event.conversation_id)
-                sessionStorage.setItem(CONVERSATION_KEY, event.conversation_id)
+                saveActiveConversationId(event.conversation_id)
               }
             } else if (event.type === 'delta') {
-              if (event.text) enqueueDelta(assistantId, event.text)
+              if (event.text) enqueueDelta(assistantId, event.text, capturedViewToken)
             } else if (event.type === 'tool_start') {
               setMessages((current) =>
                 current.map((item) =>
@@ -492,13 +726,13 @@ function ChatScreen({ profile, token, onSignOut }) {
                 cancelAnimationFrame(rafRef.current)
                 rafRef.current = null
               }
-              deltaBufferRef.current = { assistantId: null, text: '' }
+              deltaBufferRef.current = { assistantId: null, text: '', viewToken: capturedViewToken }
               if (event.conversation_id) {
                 setConversationId(event.conversation_id)
-                sessionStorage.setItem(CONVERSATION_KEY, event.conversation_id)
+                saveActiveConversationId(event.conversation_id)
               }
-              setMessages((current) => {
-                const next = current.map((item) =>
+              setMessages((current) =>
+                current.map((item) =>
                   item.id === assistantId
                     ? {
                         ...item,
@@ -513,18 +747,16 @@ function ChatScreen({ profile, token, onSignOut }) {
                         failed: false,
                       }
                     : item,
-                )
-                persistMessages(next)
-                return next
-              })
+                ),
+              )
             } else if (event.type === 'error') {
               if (rafRef.current !== null) {
                 cancelAnimationFrame(rafRef.current)
                 rafRef.current = null
               }
-              deltaBufferRef.current = { assistantId: null, text: '' }
-              setMessages((current) => {
-                const next = current.map((item) =>
+              deltaBufferRef.current = { assistantId: null, text: '', viewToken: capturedViewToken }
+              setMessages((current) =>
+                current.map((item) =>
                   item.id === assistantId
                     ? {
                         ...item,
@@ -534,28 +766,33 @@ function ChatScreen({ profile, token, onSignOut }) {
                         failed: true,
                       }
                     : item,
-                )
-                persistMessages(next)
-                return next
-              })
+                ),
+              )
               throw new ApiError(event.message, event.status)
             }
           },
         })
-        setCartLoading(true)
-        await refreshCart()
+        await refreshConversations()
+        if (isActive()) {
+          setCartLoading(true)
+          await refreshCart()
+        }
       } catch (error) {
         if (error?.name === 'AbortError') return
+        if (!isActive()) {
+          refreshConversations()
+          return
+        }
 
         if (rafRef.current !== null) {
           cancelAnimationFrame(rafRef.current)
           rafRef.current = null
         }
-        deltaBufferRef.current = { assistantId: null, text: '' }
+        deltaBufferRef.current = { assistantId: null, text: '', viewToken: capturedViewToken }
 
         if (error instanceof ApiError && error.status === 401) {
-          setMessages((current) => {
-            const next = current.map((item) =>
+          setMessages((current) =>
+            current.map((item) =>
               item.id === assistantId
                 ? {
                     ...item,
@@ -567,14 +804,13 @@ function ChatScreen({ profile, token, onSignOut }) {
                     failed: true,
                   }
                 : item,
-            )
-            persistMessages(next)
-            return next
-          })
+            ),
+          )
           handleUnauthorized()
         } else if (error instanceof ApiError && error.status === 404 && activeConversationId) {
-          setMessages((current) => {
-            const next = current.map((item) =>
+          setConversations((current) => removeConversation(current, activeConversationId))
+          setMessages((current) =>
+            current.map((item) =>
               item.id === assistantId
                 ? {
                     ...item,
@@ -584,16 +820,14 @@ function ChatScreen({ profile, token, onSignOut }) {
                     failed: true,
                   }
                 : item,
-            )
-            persistMessages(next)
-            return next
-          })
+            ),
+          )
           setConversationId(null)
-          sessionStorage.removeItem(CONVERSATION_KEY)
+          saveActiveConversationId(null)
           setRequestError('This conversation expired. Start a new conversation to continue.')
         } else {
-          setMessages((current) => {
-            const next = current.map((item) =>
+          setMessages((current) =>
+            current.map((item) =>
               item.id === assistantId
                 ? {
                     ...item,
@@ -605,18 +839,25 @@ function ChatScreen({ profile, token, onSignOut }) {
                     failed: true,
                   }
                 : item,
-            )
-            persistMessages(next)
-            return next
-          })
+            ),
+          )
           setRequestError(error.message)
+          refreshConversations()
         }
       } finally {
         if (abortRef.current === controller) abortRef.current = null
-        setBusy(false)
+        if (isActive()) setBusy(false)
       }
     },
-    [enqueueDelta, handleUnauthorized, persistMessages, refreshCart, token],
+    [
+      enqueueDelta,
+      handleUnauthorized,
+      messagesLoading,
+      refreshCart,
+      refreshConversations,
+      saveActiveConversationId,
+      token,
+    ],
   )
 
   const retryMessage = useCallback(
@@ -650,11 +891,9 @@ function ChatScreen({ profile, token, onSignOut }) {
             body: { quantity },
           })
         }
-        setMessages((current) => {
-          const next = current.map((msg) => ({ ...msg, confirmable: false }))
-          persistMessages(next)
-          return next
-        })
+        setMessages((current) =>
+          current.map((msg) => ({ ...msg, confirmable: false })),
+        )
         setCartLoading(true)
         await refreshCart()
       } catch (error) {
@@ -667,7 +906,7 @@ function ChatScreen({ profile, token, onSignOut }) {
         setDisabledItemId('')
       }
     },
-    [handleUnauthorized, persistMessages, refreshCart, token],
+    [handleUnauthorized, refreshCart, token],
   )
 
   const handleClearCart = useCallback(async () => {
@@ -675,11 +914,9 @@ function ChatScreen({ profile, token, onSignOut }) {
     setCartError('')
     try {
       await clearCartApi(token)
-      setMessages((current) => {
-        const next = current.map((msg) => ({ ...msg, confirmable: false }))
-        persistMessages(next)
-        return next
-      })
+      setMessages((current) =>
+        current.map((msg) => ({ ...msg, confirmable: false })),
+      )
       setCartLoading(true)
       await refreshCart()
     } catch (error) {
@@ -691,7 +928,7 @@ function ChatScreen({ profile, token, onSignOut }) {
     } finally {
       setClearingCart(false)
     }
-  }, [handleUnauthorized, persistMessages, refreshCart, token])
+  }, [handleUnauthorized, refreshCart, token])
 
   const dietLabel = formatDietLabel(profile.diet)
   const itemCount = cart.items.reduce((sum, item) => sum + Number(item.quantity || 0), 0)
@@ -738,11 +975,22 @@ function ChatScreen({ profile, token, onSignOut }) {
 
         {/* Actions */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <button
+            aria-label="Open chat history"
+            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#e3d9cf] bg-white/85 px-2.5 text-xs font-semibold text-[#332a24] transition-colors hover:bg-white lg:hidden"
+            onClick={() => setHistoryDrawerOpen(true)}
+            type="button"
+          >
+            <History aria-hidden="true" className="text-[#c04314]" size={15} />
+            <span className="hidden sm:inline">Chats</span>
+          </button>
+
           {messages.length > 0 && (
             <button
               aria-label="Start new chat"
-              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#e3d9cf] bg-white/80 px-3 text-xs font-semibold text-[#473c34] transition-colors hover:bg-white hover:text-[#211b17]"
-              onClick={resetConversation}
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#e3d9cf] bg-white/80 px-3 text-xs font-semibold text-[#473c34] transition-colors hover:bg-white hover:text-[#211b17] lg:hidden"
+              disabled={creatingConversation}
+              onClick={startNewChat}
               title="New chat"
               type="button"
             >
@@ -779,8 +1027,22 @@ function ChatScreen({ profile, token, onSignOut }) {
         </div>
       </header>
 
-      {/* Main split workspace */}
-      <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_380px] xl:grid-cols-[minmax(0,1fr)_410px]">
+      {/* Main workspace: chat history rail + conversation + cart rail */}
+      <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)_360px] xl:grid-cols-[276px_minmax(0,1fr)_390px]">
+        <ConversationSidebar
+          activeConversationId={conversationId}
+          busy={busy}
+          conversations={conversations}
+          creating={creatingConversation}
+          error={conversationsError}
+          loading={conversationsLoading}
+          onDeleteConversation={handleDeleteConversation}
+          onNewChat={startNewChat}
+          onRenameConversation={handleRenameConversation}
+          onRetry={() => refreshConversations({ showLoading: true })}
+          onSelectConversation={handleSelectConversation}
+        />
+
         {/* Conversation column */}
         <section
           aria-label="Conversation"
@@ -792,7 +1054,16 @@ function ChatScreen({ profile, token, onSignOut }) {
             onScroll={handleScroll}
             ref={messageListRef}
           >
-            {messages.length === 0 ? (
+            {messagesLoading ? (
+              <div
+                aria-label="Loading conversation"
+                className="mx-auto flex w-full max-w-[820px] flex-col gap-4 py-8"
+              >
+                <div className="ml-auto h-12 w-2/3 animate-pulse rounded-2xl bg-[#f1e1d6]" />
+                <div className="h-24 w-4/5 animate-pulse rounded-2xl bg-white/75" />
+                <div className="ml-auto h-10 w-1/2 animate-pulse rounded-2xl bg-[#f1e1d6]" />
+              </div>
+            ) : messages.length === 0 ? (
               <EmptyConcierge
                 budget={cart.budget}
                 onStarter={sendMessage}
@@ -842,7 +1113,7 @@ function ChatScreen({ profile, token, onSignOut }) {
                   {requestError.toLowerCase().includes('new conversation') && (
                     <button
                       className="shrink-0 font-semibold underline"
-                      onClick={resetConversation}
+                      onClick={startNewChat}
                       type="button"
                     >
                       New chat
@@ -851,7 +1122,11 @@ function ChatScreen({ profile, token, onSignOut }) {
                 </div>
               )}
 
-              <ChatComposer busy={busy} onSend={sendMessage} onStop={stopStreaming} />
+              <ChatComposer
+                busy={busy || messagesLoading}
+                onSend={sendMessage}
+                onStop={stopStreaming}
+              />
 
               <p className="mt-2 text-center text-[11px] text-[#8e8075]">
                 Genie verifies diet, allergens, and prices with Twiggy’s live tools. Press{' '}
@@ -898,6 +1173,25 @@ function ChatScreen({ profile, token, onSignOut }) {
         </div>
       )}
 
+      {/* Mobile / tablet slide-over chat history drawer */}
+      {historyDrawerOpen && (
+        <ConversationSidebar
+          activeConversationId={conversationId}
+          busy={busy}
+          conversations={conversations}
+          creating={creatingConversation}
+          error={conversationsError}
+          isDrawer
+          loading={conversationsLoading}
+          onCloseDrawer={() => setHistoryDrawerOpen(false)}
+          onDeleteConversation={handleDeleteConversation}
+          onNewChat={startNewChat}
+          onRenameConversation={handleRenameConversation}
+          onRetry={() => refreshConversations({ showLoading: true })}
+          onSelectConversation={handleSelectConversation}
+        />
+      )}
+
       {/* Mobile / tablet slide-over cart drawer */}
       {cartDrawerOpen && (
         <CartPanel
@@ -917,11 +1211,16 @@ function ChatScreen({ profile, token, onSignOut }) {
 
       {/* Account preferences modal */}
       <AccountModal
-        budget={cart.budget}
+        budget={profile.budget ?? cart.budget}
         onClose={() => setAccountOpen(false)}
+        onProfileUpdated={async (updatedProfile) => {
+          if (onProfileUpdated) onProfileUpdated(updatedProfile)
+          await refreshCart()
+        }}
         onSignOut={onSignOut}
         open={accountOpen}
         profile={profile}
+        token={token}
       />
     </div>
   )

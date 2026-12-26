@@ -3,13 +3,13 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Iterable
 from uuid import UUID
 
-from langchain_core.messages import BaseMessage, message_to_dict, messages_from_dict
-from sqlalchemy import func, select, update
+from langchain_core.messages import AIMessage, BaseMessage, message_to_dict, messages_from_dict
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from backend.app.models.agent_conversation import AgentConversation
@@ -61,6 +61,37 @@ class ConversationRecord:
     summary_text: str | None
     summary_through_sequence: int
     pending_order_confirmation_id: int | None
+    title: str | None = None
+
+
+@dataclass(frozen=True)
+class ConversationSummaryRecord:
+    id: UUID
+    user_id: int
+    title: str
+    custom_title: str | None
+    created_at: datetime
+    updated_at: datetime
+    message_count: int
+    has_pending_confirmation: bool
+    has_summary: bool
+
+
+@dataclass(frozen=True)
+class ConversationDisplayMessage:
+    id: str
+    role: str
+    text: str
+    created_at: datetime
+    sequence: int
+    turn_id: UUID
+    confirmable: bool = False
+
+
+@dataclass(frozen=True)
+class ConversationDetailRecord:
+    summary: ConversationSummaryRecord
+    messages: tuple[ConversationDisplayMessage, ...]
 
 
 @dataclass(frozen=True)
@@ -115,6 +146,68 @@ _ROLE_BY_LANGCHAIN_TYPE = {
     "tool": "tool",
 }
 _SAFE_ERROR_CODE = re.compile(r"[A-Z0-9][A-Z0-9_.-]{0,79}\Z")
+MAX_CONVERSATION_TITLE_LENGTH = 120
+DERIVED_TITLE_MAX_LENGTH = 60
+DEFAULT_CONVERSATION_TITLE = "New chat"
+_PREVIEW_CONFIRMATION_TEXT = (
+    "Reply YES to place this exact order, or NO to discard this preview."
+)
+
+
+def normalize_conversation_title(title: str) -> str:
+    collapsed = " ".join(title.split())
+    if not collapsed:
+        raise ValueError("Conversation title cannot be blank.")
+    if len(collapsed) > MAX_CONVERSATION_TITLE_LENGTH:
+        raise ValueError(
+            f"Conversation title must be {MAX_CONVERSATION_TITLE_LENGTH} characters or fewer."
+        )
+    return collapsed
+
+
+def _extract_message_text(payload: dict | None) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    data = payload.get("data")
+    content = data.get("content") if isinstance(data, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
+def derive_conversation_title(
+    explicit_title: str | None, first_user_payload: dict | None = None
+) -> str:
+    if isinstance(explicit_title, str):
+        cleaned = " ".join(explicit_title.split())
+        if cleaned:
+            return cleaned
+    text = " ".join(_extract_message_text(first_user_payload).split())
+    if not text:
+        return DEFAULT_CONVERSATION_TITLE
+    if len(text) <= DERIVED_TITLE_MAX_LENGTH:
+        return text
+    cutoff = text.rfind(" ", 0, DERIVED_TITLE_MAX_LENGTH - 1)
+    if cutoff < DERIVED_TITLE_MAX_LENGTH // 2:
+        cutoff = DERIVED_TITLE_MAX_LENGTH - 1
+    return text[:cutoff].rstrip(" ,;:-") + "\u2026"
+
+
+def _is_active_confirmation(confirmation: OrderConfirmation | None) -> bool:
+    if confirmation is None or confirmation.used or confirmation.invalidated:
+        return False
+    expires = confirmation.expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    else:
+        expires = expires.astimezone(timezone.utc)
+    return expires > datetime.now(timezone.utc)
 
 
 def serialize_langchain_message(message: BaseMessage) -> tuple[str, dict]:
@@ -155,6 +248,7 @@ class AgentConversationRepository:
             summary_text=row.summary_text,
             summary_through_sequence=row.summary_through_sequence,
             pending_order_confirmation_id=row.pending_order_confirmation_id,
+            title=row.title,
         )
 
     @staticmethod
@@ -181,14 +275,251 @@ class AgentConversationRepository:
             created_at=row.created_at,
         )
 
-    def create_conversation(self, user_id: int) -> ConversationRecord:
+    def create_conversation(
+        self, user_id: int, title: str | None = None
+    ) -> ConversationRecord:
         if self.db.get(User, user_id) is None:
             raise ConversationNotFound("Authenticated user was not found.")
-        row = AgentConversation(user_id=user_id)
+        normalized_title = (
+            normalize_conversation_title(title) if title is not None else None
+        )
+        row = AgentConversation(user_id=user_id, title=normalized_title)
         self.db.add(row)
         self.db.flush()
         self.db.refresh(row)
         return self._conversation_record(row)
+
+    def _build_summaries(
+        self, rows: list[AgentConversation]
+    ) -> list[ConversationSummaryRecord]:
+        if not rows:
+            return []
+        ids = [row.id for row in rows]
+        counts = dict(
+            self.db.execute(
+                select(AgentMessage.conversation_id, func.count(AgentMessage.id))
+                .where(
+                    AgentMessage.conversation_id.in_(ids),
+                    AgentMessage.role.in_(("user", "assistant")),
+                )
+                .group_by(AgentMessage.conversation_id)
+            ).all()
+        )
+        first_seq_subq = (
+            select(
+                AgentMessage.conversation_id.label("conversation_id"),
+                func.min(AgentMessage.sequence).label("min_seq"),
+            )
+            .where(
+                AgentMessage.conversation_id.in_(ids),
+                AgentMessage.role == "user",
+            )
+            .group_by(AgentMessage.conversation_id)
+            .subquery()
+        )
+        first_user_payloads = {
+            cid: payload
+            for cid, payload in self.db.execute(
+                select(AgentMessage.conversation_id, AgentMessage.payload).join(
+                    first_seq_subq,
+                    (AgentMessage.conversation_id == first_seq_subq.c.conversation_id)
+                    & (AgentMessage.sequence == first_seq_subq.c.min_seq),
+                )
+            ).all()
+        }
+        confirmation_ids = [
+            row.pending_order_confirmation_id
+            for row in rows
+            if row.pending_order_confirmation_id is not None
+        ]
+        confirmations = (
+            {
+                conf.id: conf
+                for conf in self.db.scalars(
+                    select(OrderConfirmation).where(
+                        OrderConfirmation.id.in_(confirmation_ids)
+                    )
+                ).all()
+            }
+            if confirmation_ids
+            else {}
+        )
+        return [
+            ConversationSummaryRecord(
+                id=row.id,
+                user_id=row.user_id,
+                title=derive_conversation_title(row.title, first_user_payloads.get(row.id)),
+                custom_title=row.title,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+                message_count=int(counts.get(row.id, 0)),
+                has_pending_confirmation=(
+                    row.pending_order_confirmation_id is not None
+                    and confirmations.get(row.pending_order_confirmation_id) is not None
+                    and confirmations[row.pending_order_confirmation_id].user_id == row.user_id
+                    and _is_active_confirmation(confirmations[row.pending_order_confirmation_id])
+                ),
+                has_summary=bool(row.summary_text),
+            )
+            for row in rows
+        ]
+
+    def list_conversations(
+        self, user_id: int, limit: int = 30, offset: int = 0
+    ) -> tuple[list[ConversationSummaryRecord], int]:
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100.")
+        if offset < 0:
+            raise ValueError("offset cannot be negative.")
+        total = int(
+            self.db.scalar(
+                select(func.count(AgentConversation.id)).where(
+                    AgentConversation.user_id == user_id
+                )
+            )
+            or 0
+        )
+        rows = list(
+            self.db.scalars(
+                select(AgentConversation)
+                .where(AgentConversation.user_id == user_id)
+                .order_by(AgentConversation.updated_at.desc(), AgentConversation.id.desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+        )
+        return self._build_summaries(rows), total
+
+    def get_conversation_summary(
+        self, conversation_id: UUID, user_id: int
+    ) -> ConversationSummaryRecord:
+        row = self.db.scalar(
+            select(AgentConversation).where(
+                AgentConversation.id == conversation_id,
+                AgentConversation.user_id == user_id,
+            )
+        )
+        if row is None:
+            raise ConversationNotFound("Conversation not found.")
+        return self._build_summaries([row])[0]
+
+    def get_conversation_detail(
+        self, conversation_id: UUID, user_id: int
+    ) -> ConversationDetailRecord:
+        row = self.db.scalar(
+            select(AgentConversation).where(
+                AgentConversation.id == conversation_id,
+                AgentConversation.user_id == user_id,
+            )
+        )
+        if row is None:
+            raise ConversationNotFound("Conversation not found.")
+        summary = self._build_summaries([row])[0]
+        message_rows = list(
+            self.db.scalars(
+                select(AgentMessage)
+                .where(AgentMessage.conversation_id == conversation_id)
+                .order_by(AgentMessage.sequence)
+            ).all()
+        )
+        visible_messages: list[ConversationDisplayMessage] = []
+        if message_rows:
+            decoded_messages = deserialize_langchain_messages(message_rows)
+            for stored, decoded in zip(message_rows, decoded_messages):
+                if stored.role == "user":
+                    text = _extract_message_text(stored.payload).strip()
+                    if text:
+                        visible_messages.append(
+                            ConversationDisplayMessage(
+                                id=f"msg-{stored.id}",
+                                role="user",
+                                text=text,
+                                created_at=stored.created_at,
+                                sequence=stored.sequence,
+                                turn_id=stored.turn_id,
+                            )
+                        )
+                elif (
+                    stored.role == "assistant"
+                    and isinstance(decoded, AIMessage)
+                    and not decoded.tool_calls
+                ):
+                    text = _extract_message_text(stored.payload).strip()
+                    if text:
+                        visible_messages.append(
+                            ConversationDisplayMessage(
+                                id=f"msg-{stored.id}",
+                                role="assistant",
+                                text=text,
+                                created_at=stored.created_at,
+                                sequence=stored.sequence,
+                                turn_id=stored.turn_id,
+                            )
+                        )
+        if (
+            summary.has_pending_confirmation
+            and visible_messages
+            and visible_messages[-1].role == "assistant"
+            and _PREVIEW_CONFIRMATION_TEXT in visible_messages[-1].text
+        ):
+            last = visible_messages[-1]
+            visible_messages[-1] = ConversationDisplayMessage(
+                id=last.id,
+                role=last.role,
+                text=last.text,
+                created_at=last.created_at,
+                sequence=last.sequence,
+                turn_id=last.turn_id,
+                confirmable=True,
+            )
+        return ConversationDetailRecord(
+            summary=summary,
+            messages=tuple(visible_messages),
+        )
+
+    def rename_conversation(
+        self, conversation_id: UUID, user_id: int, title: str
+    ) -> ConversationSummaryRecord:
+        normalized_title = normalize_conversation_title(title)
+        result = self.db.execute(
+            update(AgentConversation)
+            .where(
+                AgentConversation.id == conversation_id,
+                AgentConversation.user_id == user_id,
+            )
+            .values(
+                title=normalized_title,
+                version=AgentConversation.version + 1,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        if result.rowcount != 1:
+            raise ConversationNotFound("Conversation not found.")
+        return self.get_conversation_summary(conversation_id, user_id)
+
+    def delete_conversation(self, conversation_id: UUID, user_id: int) -> None:
+        # Lock the owned conversation row before checking for running turns.
+        row = self._touch_owned_conversation(conversation_id, user_id)
+        running_turn = self.db.scalar(
+            select(AgentTurn.id).where(
+                AgentTurn.conversation_id == conversation_id,
+                AgentTurn.status == "running",
+            )
+        )
+        if running_turn is not None:
+            raise TurnAlreadyRunning(
+                "Cannot delete a conversation while a response is running."
+            )
+        # Delete children explicitly so deletion cascades cleanly even if SQLite
+        # foreign_keys PRAGMA is off on a connection. Never delete OrderConfirmation.
+        self.db.execute(
+            delete(AgentMessage).where(AgentMessage.conversation_id == conversation_id)
+        )
+        self.db.execute(
+            delete(AgentTurn).where(AgentTurn.conversation_id == conversation_id)
+        )
+        self.db.delete(row)
+        self.db.flush()
 
     def get_conversation(self, conversation_id: UUID, user_id: int) -> ConversationRecord:
         row = self.db.scalar(
@@ -210,7 +541,7 @@ class AgentConversationRepository:
             )
             .values(
                 version=AgentConversation.version + 1,
-                updated_at=func.now(),
+                updated_at=datetime.now(timezone.utc),
             )
         )
         if result.rowcount != 1:
@@ -250,7 +581,7 @@ class AgentConversationRepository:
                 summary_text=summary_text,
                 summary_through_sequence=summary_through_sequence,
                 version=AgentConversation.version + 1,
-                updated_at=func.now(),
+                updated_at=datetime.now(timezone.utc),
             )
         )
         if result.rowcount != 1:
@@ -515,7 +846,7 @@ class AgentConversationRepository:
             )
             .values(
                 version=AgentConversation.version + 1,
-                updated_at=func.now(),
+                updated_at=datetime.now(timezone.utc),
             )
         )
         if result.rowcount != 1:

@@ -192,9 +192,23 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
         by_name = {tool["name"]: tool for tool in tools_payload}
         assert set(by_name) == {
             "search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order",
-            "update_cart_item", "replace_cart_item", "confirm_high_value_order",
+            "update_cart_item", "replace_cart_item", "remove_cart_item", "clear_cart",
+            "list_order_history", "get_usual_order", "confirm_high_value_order",
             "place_order", "track_order", "cancel_order",
         }
+        assert by_name["remove_cart_item"]["inputSchema"]["properties"].keys() == {"dish_id"}
+        assert by_name["remove_cart_item"]["inputSchema"].get("required") == ["dish_id"]
+        assert "user_id" not in by_name["remove_cart_item"]["inputSchema"]["properties"]
+        assert "outputSchema" in by_name["remove_cart_item"]
+        assert by_name["clear_cart"]["inputSchema"]["properties"] == {}
+        assert "outputSchema" in by_name["clear_cart"]
+        assert by_name["list_order_history"]["inputSchema"]["properties"].keys() == {
+            "limit", "offset"
+        }
+        assert "user_id" not in by_name["list_order_history"]["inputSchema"]["properties"]
+        assert "outputSchema" in by_name["list_order_history"]
+        assert by_name["get_usual_order"]["inputSchema"]["properties"] == {}
+        assert "outputSchema" in by_name["get_usual_order"]
         assert by_name["confirm_high_value_order"]["inputSchema"]["properties"].keys() == {
             "confirmation_id"
         }

@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from backend.app.auth.dependencies import get_current_user
@@ -12,7 +12,11 @@ from backend.app.schemas.order import (
     OrderPreviewResponse,
 )
 from backend.app.schemas.placed_order import PlaceOrderRequest, PlacedOrderResponse
-from backend.app.schemas.tracking import OrderTrackingResponse
+from backend.app.schemas.tracking import (
+    OrderHistoryResponse,
+    OrderTrackingResponse,
+    UsualOrderResponse,
+)
 from backend.app.services.cart_service import CartError
 from backend.app.services.order_preview import (
     ConfirmationError,
@@ -20,7 +24,13 @@ from backend.app.services.order_preview import (
     create_order_preview,
 )
 from backend.app.services.order_placement import place_order
-from backend.app.services.order_tracking import cancel_order, get_order, order_response
+from backend.app.services.order_tracking import (
+    cancel_order,
+    get_order,
+    get_usual_order,
+    list_orders,
+    order_response,
+)
 
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -59,6 +69,33 @@ def place_order_endpoint(
         return place_order(db, current_user, payload.confirmation_id)
     except ConfirmationError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+
+
+@router.get("", response_model=OrderHistoryResponse)
+def list_order_history_endpoint(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 10,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> OrderHistoryResponse:
+    orders, total = list_orders(db, current_user, limit=limit, offset=offset)
+    return OrderHistoryResponse(
+        orders=[order_response(order) for order in orders],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/usual", response_model=UsualOrderResponse)
+def get_usual_order_endpoint(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> UsualOrderResponse:
+    try:
+        return UsualOrderResponse.model_validate(get_usual_order(db, current_user))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from None
 
 
 @router.get("/{order_id}", response_model=OrderTrackingResponse)

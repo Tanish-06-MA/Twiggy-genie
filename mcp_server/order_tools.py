@@ -10,7 +10,11 @@ from backend.app.schemas.order import (
     OrderPreviewResponse,
 )
 from backend.app.schemas.placed_order import PlacedOrderResponse
-from backend.app.schemas.tracking import OrderTrackingResponse
+from backend.app.schemas.tracking import (
+    OrderHistoryResponse,
+    OrderTrackingResponse,
+    UsualOrderResponse,
+)
 from backend.app.services.cart_service import CartError
 from backend.app.services.order_preview import (
     ConfirmationError,
@@ -21,6 +25,8 @@ from backend.app.services.order_placement import place_order as place_order_serv
 from backend.app.services.order_tracking import (
     cancel_order as cancel_order_service,
     get_order,
+    get_usual_order as get_usual_order_service,
+    list_orders as list_orders_service,
     order_response,
 )
 from mcp_server.auth import get_authenticated_user_id
@@ -99,6 +105,52 @@ def register_order_tools(server) -> None:
             except ConfirmationError as exc:
                 raise ToolError(str(exc)) from None
             return PlacedOrderResponse.model_validate(result)
+        finally:
+            db.close()
+
+    @server.tool(
+        name="list_order_history",
+        description="List the authenticated user's recent orders newest-first with pagination.",
+        structured_output=True,
+    )
+    def list_order_history(
+        limit: Annotated[int, Field(ge=1, le=50)] = 10,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> OrderHistoryResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                orders, total = list_orders_service(db, user, limit=limit, offset=offset)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            return OrderHistoryResponse.model_validate({
+                "orders": [order_response(order) for order in orders],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            })
+        finally:
+            db.close()
+
+    @server.tool(
+        name="get_usual_order",
+        description="Find the authenticated user's most frequent/recent order and revalidate live availability, prices, diet, allergens, and budget.",
+        structured_output=True,
+    )
+    def get_usual_order() -> UsualOrderResponse:
+        db = SessionLocal()
+        try:
+            user = db.get(User, get_authenticated_user_id())
+            if user is None or not user.is_active:
+                raise ToolError("Authenticated user profile was not found or is inactive.")
+            try:
+                result = get_usual_order_service(db, user)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            return UsualOrderResponse.model_validate(result)
         finally:
             db.close()
 
