@@ -103,7 +103,7 @@ def register_cart_tools(server) -> None:
 
     @server.tool(
         name="remove_cart_item",
-        description="Remove one dish from your cart.",
+        description="Delete the entire dish line item regardless of quantity; use update_cart_item to decrement.",
         structured_output=True,
     )
     def remove_cart_item(

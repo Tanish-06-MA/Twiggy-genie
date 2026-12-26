@@ -280,6 +280,56 @@ def test_mcp_remove_cart_item_preserves_other_items_and_isolates_users(e2e_fix_a
         assert conf.invalidated is True
 
 
+def test_mcp_decrement_vs_remove_entire_line_item_and_tool_guidance(e2e_fix_api):
+    _, sessions, build_mcp_app = e2e_fix_api
+    with sessions() as db:
+        db.add(
+            Dish(
+                id="D0163", restaurant_id="R1", name="Fruit Custard (Regular)", veg_type="veg",
+                jain_friendly=True, spice_level=1, allergens=None, price=100,
+                prep_minutes=10, rating=4.4,
+            )
+        )
+        db.commit()
+
+    alice_token = create_access_token(1)
+    with TestClient(build_mcp_app(), base_url="http://localhost") as mcp_client_http:
+        alice_hdr = _open_mcp_session(mcp_client_http, alice_token)
+
+        listed = mcp_client_http.post(
+            "/mcp",
+            headers=alice_hdr,
+            json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+        )
+        assert listed.status_code == 200
+        tools_by_name = {t["name"]: t for t in _parse_mcp_sse(listed.text)["result"]["tools"]}
+        remove_desc = tools_by_name["remove_cart_item"]["description"].lower()
+        assert "entire" in remove_desc
+        assert "regardless of quantity" in remove_desc
+        assert "update_cart_item" in remove_desc
+        assert "decrement" in agent_graph.AGENT_SYSTEM_PROMPT.lower()
+        assert "delete entire line item" in agent_graph.AGENT_SYSTEM_PROMPT.lower()
+        assert "empty entire cart" in agent_graph.AGENT_SYSTEM_PROMPT.lower()
+
+        assert _call_mcp_tool(mcp_client_http, alice_hdr, 11, "add_to_cart", {"dish_id": "D0163", "quantity": 2})["isError"] is False
+        assert _call_mcp_tool(mcp_client_http, alice_hdr, 12, "add_to_cart", {"dish_id": "D_IDLI", "quantity": 1})["isError"] is False
+
+        # Decrementing Fruit Custard from 2 -> 1 must leave quantity 1 and preserve Idli Sambar.
+        decremented = _call_mcp_tool(mcp_client_http, alice_hdr, 13, "update_cart_item", {"dish_id": "D0163", "quantity": 1})
+        assert decremented["isError"] is False
+        items_after_dec = {i["dish_id"]: i["quantity"] for i in decremented["structuredContent"]["items"]}
+        assert items_after_dec == {"D0163": 1, "D_IDLI": 1}
+        assert Decimal(str(decremented["structuredContent"]["subtotal"])) == Decimal("220")
+
+        # Restore quantity 2, then remove_cart_item must delete the ENTIRE line item while keeping Idli Sambar.
+        assert _call_mcp_tool(mcp_client_http, alice_hdr, 14, "update_cart_item", {"dish_id": "D0163", "quantity": 2})["isError"] is False
+        removed = _call_mcp_tool(mcp_client_http, alice_hdr, 15, "remove_cart_item", {"dish_id": "D0163"})
+        assert removed["isError"] is False
+        items_after_remove = {i["dish_id"]: i["quantity"] for i in removed["structuredContent"]["items"]}
+        assert items_after_remove == {"D_IDLI": 1}
+        assert Decimal(str(removed["structuredContent"]["subtotal"])) == Decimal("120")
+
+
 # --- 2. clear_cart ---
 
 
