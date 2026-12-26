@@ -80,7 +80,9 @@ class AgentConversationPersistenceService:
     def get_conversation_detail(
         self, conversation_id: UUID, user_id: int
     ) -> ConversationDetailRecord:
-        return self._read(
+        # Use _write so any elapsed simulator status advance on an embedded
+        # order tracking card is committed authoritatively to the database.
+        return self._write(
             lambda repository: repository.get_conversation_detail(
                 conversation_id, user_id
             )

@@ -30,7 +30,7 @@ from backend.app.agent.trace import AgentTrace, build_agent_trace
 
 logger = logging.getLogger(__name__)
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
 AGENT_RECURSION_LIMIT = 12
 AGENT_MAX_TOOL_ROUNDS = 5
 MAX_DISTINCT_MENUS_PER_TURN = 3
@@ -78,7 +78,9 @@ AGENT_SYSTEM_PROMPT = (
     "is_open, the current status in Asia/Kolkata (treat prior-turn is_open as non-authoritative). "
     "Never repeat identical search_restaurants/get_menu calls; after 2-3 eligible menus without finding a dish, "
     "stop, report it absent from checked menus, and offer safe alternatives or one clarifying question. "
-    "Compact search_restaurants/get_menu JSON puts column names in 'cols' matching each row array."
+    "Compact search_restaurants/get_menu JSON puts column names in 'cols' matching each row array. "
+    "Reply in the user's language (English, Hindi, or Hinglish), keeping dish/restaurant names, "
+    "prices, quantities, diet rules, and allergen warnings exact."
 )
 
 
@@ -524,7 +526,7 @@ def _wrap_tools_with_menu_cap(
             return await original_tool.ainvoke(kwargs)
 
         wrapped.append(
-            StructuredTool(
+            StructuredTool.from_function(
                 name=original_tool.name,
                 description=original_tool.description,
                 args_schema=original_tool.args_schema,
@@ -586,7 +588,7 @@ def build_agent_graph(
     def after_assistant(state: AgentState) -> str:
         if wrap_up_active:
             return END
-        return tools_condition(state)
+        return tools_condition(state["messages"])
 
     graph = StateGraph(AgentState)
     graph.add_node("assistant", call_model)

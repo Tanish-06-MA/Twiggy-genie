@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react'
 import { formatRelativeTime } from '../lib/conversations.js'
+import BrandMark from './BrandMark.jsx'
 
 const ConversationRow = memo(function ConversationRow({
   conversation,
@@ -76,15 +77,15 @@ const ConversationRow = memo(function ConversationRow({
     <li
       className={`group relative rounded-2xl border transition-all ${
         active
-          ? 'border-[#e7bfa7] bg-white/95 shadow-[0_6px_18px_rgba(191,66,20,0.08)]'
-          : 'border-transparent bg-transparent hover:border-[#e6dcd2] hover:bg-white/65'
+          ? 'border-[var(--accent-border)] bg-[var(--surface-card-hover)] shadow-[0_6px_20px_var(--accent-glow)]'
+          : 'border-transparent bg-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--surface-card)]'
       }`}
     >
       {editing ? (
         <form className="p-2" onSubmit={submitRename}>
           <input
             aria-label="Conversation title"
-            className="w-full rounded-xl border border-[#dfcbbd] bg-white px-2.5 py-1.5 text-[12.5px] font-medium text-[#211b17] outline-none focus:border-[#d9521e]"
+            className="glass-input w-full rounded-xl px-2.5 py-1.5 text-[12.5px] font-medium"
             disabled={actionBusy}
             maxLength={120}
             onChange={(event) => {
@@ -103,14 +104,14 @@ const ConversationRow = memo(function ConversationRow({
             value={draftTitle}
           />
           {actionError && (
-            <p className="mt-1 px-0.5 text-[11px] text-[#a5331d]" role="alert">
+            <p className="mt-1 px-0.5 text-[11px] text-[var(--danger-text)]" role="alert">
               {actionError}
             </p>
           )}
           <div className="mt-1.5 flex items-center justify-end gap-1">
             <button
               aria-label="Cancel rename"
-              className="rounded-lg p-1 text-[#74675c] hover:bg-black/5 hover:text-[#211b17]"
+              className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
               disabled={actionBusy}
               onClick={() => {
                 setEditing(false)
@@ -123,7 +124,7 @@ const ConversationRow = memo(function ConversationRow({
             </button>
             <button
               aria-label="Save title"
-              className="rounded-lg bg-[#d9521e] p-1 text-white hover:bg-[#c04314] disabled:opacity-50"
+              className="saffron-btn rounded-lg p-1 disabled:opacity-50"
               disabled={actionBusy}
               type="submit"
             >
@@ -133,17 +134,17 @@ const ConversationRow = memo(function ConversationRow({
         </form>
       ) : confirmingDelete ? (
         <div className="p-2.5">
-          <p className="text-[12px] font-medium leading-snug text-[#423730]">
+          <p className="text-[12px] font-medium leading-snug text-[var(--text-primary)]">
             Delete this chat?
           </p>
           {actionError && (
-            <p className="mt-1 text-[11px] text-[#a5331d]" role="alert">
+            <p className="mt-1 text-[11px] text-[var(--danger-text)]" role="alert">
               {actionError}
             </p>
           )}
           <div className="mt-2 flex items-center gap-1.5">
             <button
-              className="flex-1 rounded-lg bg-[#b93820] px-2.5 py-1 text-[11.5px] font-semibold text-white hover:bg-[#9c2e19] disabled:opacity-50"
+              className="flex-1 rounded-lg bg-[#dc2626] px-2.5 py-1 text-[11.5px] font-semibold text-white hover:bg-[#b91c1c] disabled:opacity-50"
               disabled={actionBusy}
               onClick={confirmDelete}
               type="button"
@@ -151,7 +152,7 @@ const ConversationRow = memo(function ConversationRow({
               {actionBusy ? 'Deleting…' : 'Delete'}
             </button>
             <button
-              className="rounded-lg border border-[#ded3c9] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#52463e] hover:bg-[#f8f3ed]"
+              className="glass-pill rounded-lg px-2.5 py-1 text-[11.5px] font-medium"
               disabled={actionBusy}
               onClick={() => {
                 setConfirmingDelete(false)
@@ -176,8 +177,8 @@ const ConversationRow = memo(function ConversationRow({
               aria-hidden="true"
               className={`mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-lg ${
                 active
-                  ? 'bg-[#fff0e6] text-[#c04314]'
-                  : 'bg-[#f1eae2] text-[#7c6e63] group-hover:bg-[#fce9dc] group-hover:text-[#b43f14]'
+                  ? 'tone-accent'
+                  : 'bg-[var(--surface-subtle)] text-[var(--text-muted)] group-hover:text-[var(--accent-text)]'
               }`}
             >
               <MessageSquare size={12.5} strokeWidth={2.2} />
@@ -185,15 +186,17 @@ const ConversationRow = memo(function ConversationRow({
             <span className="min-w-0 flex-1">
               <span
                 className={`block truncate text-[12.5px] leading-snug ${
-                  active ? 'font-semibold text-[#211b17]' : 'font-medium text-[#3b312a]'
+                  active
+                    ? 'font-semibold text-[var(--text-primary)]'
+                    : 'font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]'
                 }`}
               >
                 {conversation.title}
               </span>
-              <span className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-[#8a7c71]">
+              <span className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                 {timeLabel && <span>{timeLabel}</span>}
                 {conversation.has_pending_confirmation && (
-                  <span className="rounded-full bg-[#fff1e6] px-1.5 py-px font-medium text-[#b83f12]">
+                  <span className="tone-info rounded-full px-1.5 py-px font-medium">
                     Preview
                   </span>
                 )}
@@ -210,7 +213,7 @@ const ConversationRow = memo(function ConversationRow({
           >
             <button
               aria-label={`Rename ${conversation.title}`}
-              className="rounded-lg p-1 text-[#827468] transition-colors hover:bg-black/5 hover:text-[#211b17]"
+              className="rounded-lg p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
               disabled={disabled}
               onClick={() => {
                 setDraftTitle(conversation.title)
@@ -225,7 +228,7 @@ const ConversationRow = memo(function ConversationRow({
             </button>
             <button
               aria-label={`Delete ${conversation.title}`}
-              className="rounded-lg p-1 text-[#827468] transition-colors hover:bg-[#feeae6] hover:text-[#a5331d]"
+              className="rounded-lg p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger-text)]"
               disabled={disabled}
               onClick={() => {
                 setActionError('')
@@ -262,15 +265,19 @@ function SidebarBody({
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center justify-between gap-2 px-3.5 pb-2.5 pt-4">
-        <div className="min-w-0">
-          <h2 className="text-[12px] font-bold uppercase tracking-[0.08em] text-[#7a6c61]">
-            Chats
-          </h2>
+        <div className="flex min-w-0 items-center gap-2">
+          {isDrawer ? (
+            <BrandMark sizeClass="h-6" variant="logo" />
+          ) : (
+            <h2 className="text-[11.5px] font-bold uppercase tracking-[0.1em] text-[var(--text-muted)]">
+              Conversations
+            </h2>
+          )}
         </div>
         {isDrawer && (
           <button
             aria-label="Close chat history"
-            className="grid h-8 w-8 place-items-center rounded-full border border-[#e3d9cf] bg-white/80 text-[#4c4038] hover:bg-white"
+            className="glass-pill grid h-8 w-8 place-items-center rounded-full"
             onClick={onCloseDrawer}
             type="button"
           >
@@ -281,7 +288,7 @@ function SidebarBody({
 
       <div className="px-3 pb-3">
         <button
-          className="saffron-btn flex w-full items-center justify-center gap-2 rounded-2xl px-3.5 py-2.5 text-[13px] font-semibold text-white disabled:opacity-55"
+          className="saffron-btn flex w-full items-center justify-center gap-2 rounded-2xl px-3.5 py-2.5 text-[13px] font-semibold disabled:opacity-55"
           disabled={creating}
           onClick={() => {
             onNewChat()
@@ -299,19 +306,19 @@ function SidebarBody({
           <div aria-label="Loading conversations" className="space-y-2 px-1">
             {[0, 1, 2].map((index) => (
               <div
-                className="h-12 animate-pulse rounded-2xl bg-[#efe7de]/85"
+                className="skeleton-block h-12 animate-pulse rounded-2xl"
                 key={index}
               />
             ))}
           </div>
         ) : error ? (
           <div
-            className="mx-1 rounded-2xl border border-[#f2cec6] bg-[#fff4f1] p-3 text-center"
+            className="tone-danger mx-1 rounded-2xl p-3 text-center"
             role="alert"
           >
-            <p className="text-[12px] leading-snug text-[#9c321c]">{error}</p>
+            <p className="text-[12px] leading-snug">{error}</p>
             <button
-              className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-[#e8bfb6] bg-white px-2.5 py-1 text-[11.5px] font-semibold text-[#9c321c] hover:bg-[#fff8f6]"
+              className="glass-pill mt-2 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold"
               onClick={onRetry}
               type="button"
             >
@@ -321,11 +328,11 @@ function SidebarBody({
           </div>
         ) : conversations.length === 0 ? (
           <div className="px-3 py-8 text-center">
-            <div className="mx-auto mb-2.5 grid h-10 w-10 place-items-center rounded-2xl bg-[#f3ece3] text-[#9b8c80]">
+            <div className="mx-auto mb-2.5 grid h-10 w-10 place-items-center rounded-2xl bg-[var(--surface-subtle)] text-[var(--accent-text)]">
               <MessageSquare aria-hidden="true" size={18} />
             </div>
-            <p className="text-[12.5px] font-semibold text-[#473c34]">No chats yet</p>
-            <p className="mt-1 text-[11.5px] leading-relaxed text-[#8a7c71]">
+            <p className="text-[12.5px] font-semibold text-[var(--text-primary)]">No chats yet</p>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
               Start a conversation to save your orders and preferences here.
             </p>
           </div>
@@ -348,6 +355,22 @@ function SidebarBody({
           </ul>
         )}
       </div>
+
+      {!isDrawer && (
+        <div className="border-t border-[var(--border-subtle)] px-3.5 py-3">
+          <div className="flex items-center gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 py-2">
+            <BrandMark sizeClass="h-6 w-6 rounded-lg" variant="icon" />
+            <div className="min-w-0">
+              <p className="truncate text-[11.5px] font-semibold text-[var(--text-primary)]">
+                Twiggy Genie
+              </p>
+              <p className="truncate text-[10px] text-[var(--text-muted)]">
+                MCP Concierge · Live sync
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -358,13 +381,13 @@ function ConversationSidebar({ isDrawer = false, onCloseDrawer, ...props }) {
       <div className="fixed inset-0 z-40 flex lg:hidden">
         <button
           aria-label="Close chat history overlay"
-          className="absolute inset-0 bg-[#211b17]/30 backdrop-blur-[2px]"
+          className="absolute inset-0 bg-[var(--surface-overlay)] backdrop-blur-[3px]"
           onClick={onCloseDrawer}
           type="button"
         />
         <aside
           aria-label="Chat history"
-          className="glass-surface relative z-10 flex h-full w-[min(300px,84vw)] flex-col border-r border-white/80"
+          className="glass-surface-strong relative z-10 flex h-full w-[min(300px,84vw)] flex-col border-r border-[var(--border-glass)]"
         >
           <SidebarBody isDrawer onCloseDrawer={onCloseDrawer} {...props} />
         </aside>
@@ -375,7 +398,7 @@ function ConversationSidebar({ isDrawer = false, onCloseDrawer, ...props }) {
   return (
     <aside
       aria-label="Chat history"
-      className="hidden min-h-0 flex-col border-r border-[#e4d9cf]/70 bg-[#fdf9f4]/65 backdrop-blur-xl lg:flex"
+      className="glass-sidebar hidden min-h-0 flex-col lg:flex"
     >
       <SidebarBody {...props} />
     </aside>

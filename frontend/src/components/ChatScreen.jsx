@@ -4,14 +4,19 @@ import {
   Flame,
   History,
   MapPin,
+  Mic,
+  MicOff,
   Search,
   SendHorizontal,
   ShieldCheck,
   ShoppingBag,
-  Sparkles,
   Square,
   SquarePen,
+  Users,
   UtensilsCrossed,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react'
 import {
   ApiError,
@@ -40,10 +45,17 @@ import {
   formatMoney,
   greetingForHour,
 } from '../lib/session.js'
+import { SPEECH_LANGUAGES, appendTranscript } from '../lib/speech.js'
+import { useVoiceInput } from '../lib/useVoiceInput.js'
+import { useVoiceOutput } from '../lib/useVoiceOutput.js'
+import { extractInviteCodeFromUrl } from '../lib/groupOrders.js'
 import AccountModal from './AccountModal.jsx'
+import BrandMark from './BrandMark.jsx'
 import CartPanel from './CartPanel.jsx'
 import ChatMessage, { PREVIEW_CONFIRMATION_TEXT } from './ChatMessage.jsx'
 import ConversationSidebar from './ConversationSidebar.jsx'
+import GroupOrderPanel from './GroupOrderPanel.jsx'
+import ThemeToggle from './ThemeToggle.jsx'
 
 function normalizeToolsList(rawTools) {
   if (!Array.isArray(rawTools)) return []
@@ -54,16 +66,36 @@ function normalizeToolsList(rawTools) {
 
 function SafetyPill({ icon: Icon, children }) {
   return (
-    <span className="inline-flex items-center gap-1 rounded-full border border-[#d6e9dc] bg-[#eff8f2]/90 px-2.5 py-1 text-[11.5px] font-medium text-[#1c6645]">
+    <span className="tone-success inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium">
       <Icon aria-hidden="true" size={12.5} strokeWidth={2.2} />
       <span className="truncate">{children}</span>
     </span>
   )
 }
 
-const ChatComposer = memo(function ChatComposer({ busy, onSend, onStop }) {
+const ChatComposer = memo(function ChatComposer({
+  busy,
+  onSend,
+  onStop,
+  onBeforeVoiceStart,
+  onVoiceLangChange,
+  abortVoiceRef,
+  ttsSupported,
+  autoSpeak,
+  onToggleAutoSpeak,
+}) {
   const [draft, setDraft] = useState('')
   const textareaRef = useRef(null)
+  const draftRef = useRef(draft)
+  const busyRef = useRef(busy)
+
+  useEffect(() => {
+    draftRef.current = draft
+  }, [draft])
+
+  useEffect(() => {
+    busyRef.current = busy
+  }, [busy])
 
   const resize = useCallback(() => {
     const el = textareaRef.current
@@ -72,62 +104,250 @@ const ChatComposer = memo(function ChatComposer({ busy, onSend, onStop }) {
     el.style.height = `${Math.min(el.scrollHeight, 136)}px`
   }, [])
 
+  const handleFinalTranscript = useCallback(
+    (transcript) => {
+      const combined = appendTranscript(draftRef.current, transcript).trim()
+      if (!combined) return
+      if (busyRef.current) {
+        // Never interrupt an active stream; keep finalized speech in the draft.
+        setDraft(combined)
+        draftRef.current = combined
+        requestAnimationFrame(() => resize())
+        return
+      }
+      setDraft('')
+      draftRef.current = ''
+      if (textareaRef.current) textareaRef.current.style.height = 'auto'
+      onSend(combined)
+    },
+    [onSend, resize],
+  )
+
+  const voice = useVoiceInput({
+    onFinalTranscript: handleFinalTranscript,
+    onBeforeStart: onBeforeVoiceStart,
+  })
+
+  useEffect(() => {
+    if (abortVoiceRef) abortVoiceRef.current = voice.abort
+    return () => {
+      if (abortVoiceRef?.current === voice.abort) abortVoiceRef.current = null
+    }
+  }, [abortVoiceRef, voice.abort])
+
+  useEffect(() => {
+    onVoiceLangChange?.(voice.lang)
+  }, [onVoiceLangChange, voice.lang])
+
   const submit = useCallback(() => {
     const trimmed = draft.trim()
     if (!trimmed || busy) return
+    voice.abort()
     setDraft('')
+    draftRef.current = ''
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
     onSend(trimmed)
-  }, [draft, busy, onSend])
+  }, [draft, busy, onSend, voice])
+
+  const activeLangMeta = SPEECH_LANGUAGES.find((item) => item.id === voice.lang) ?? SPEECH_LANGUAGES[0]
 
   return (
-    <form
-      className="glass-composer flex items-end gap-2 rounded-[24px] p-2 pl-4"
-      onSubmit={(event) => {
-        event.preventDefault()
-        submit()
-      }}
-    >
-      <textarea
-        aria-label="Message Twiggy Genie"
-        className="atelier-scroll max-h-[136px] min-h-[26px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.45] text-[#211b17] outline-none placeholder:text-[#8c7e73]"
-        disabled={busy}
-        onChange={(event) => {
-          setDraft(event.target.value)
-          resize()
-        }}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey) {
-            event.preventDefault()
-            submit()
-          }
-        }}
-        placeholder="Ask for spicy dishes, open restaurants, cart swaps…"
-        ref={textareaRef}
-        rows={1}
-        value={draft}
-      />
+    <div className="space-y-1.5">
+      {voice.error && (
+        <div
+          className="tone-danger flex items-center justify-between gap-2 rounded-2xl px-3 py-1.5 text-[11.5px] leading-snug"
+          role="alert"
+        >
+          <span>{voice.error}</span>
+          <button
+            aria-label="Dismiss voice error"
+            className="shrink-0 rounded-md p-0.5 opacity-80 hover:bg-[var(--surface-hover)] hover:opacity-100"
+            onClick={voice.clearError}
+            type="button"
+          >
+            <X aria-hidden="true" size={12.5} />
+          </button>
+        </div>
+      )}
 
-      {busy ? (
+      {voice.listening && (
+        <div
+          aria-live="polite"
+          className="flex items-center gap-2 px-2 text-[11.5px] text-[var(--accent-text)]"
+        >
+          <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-[var(--accent-cyan)]" />
+          <span className="font-medium">
+            Listening ({activeLangMeta.shortLabel})…
+          </span>
+          {voice.interimText && (
+            <span className="truncate italic text-[var(--text-secondary)]">“{voice.interimText}”</span>
+          )}
+        </div>
+      )}
+
+      <form
+        className={`glass-composer flex items-end gap-1.5 rounded-[24px] p-2 pl-3.5 ${
+          voice.listening ? 'border-[var(--accent-cyan)] ring-2 ring-[var(--accent-soft)]' : ''
+        }`}
+        onSubmit={(event) => {
+          event.preventDefault()
+          submit()
+        }}
+      >
+        <textarea
+          aria-label="Message Twiggy Genie"
+          className="atelier-scroll max-h-[136px] min-h-[26px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+          disabled={busy}
+          onChange={(event) => {
+            setDraft(event.target.value)
+            resize()
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.shiftKey) {
+              event.preventDefault()
+              submit()
+            }
+          }}
+          placeholder="Ask for spicy dishes, open restaurants, cart swaps…"
+          ref={textareaRef}
+          rows={1}
+          value={draft}
+        />
+
+        {voice.supported && (
+          <div
+            aria-label="Voice input language"
+            className="hidden shrink-0 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-0.5 text-[10.5px] font-semibold sm:flex"
+            role="group"
+          >
+            {SPEECH_LANGUAGES.map((item) => {
+              const selected = voice.lang === item.id
+              return (
+                <button
+                  aria-label={item.label}
+                  aria-pressed={selected}
+                  className={`rounded-full px-2 py-1 transition-colors ${
+                    selected
+                      ? 'bg-[var(--surface-card-hover)] text-[var(--accent-text)] shadow-xs'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                  disabled={busy || voice.listening}
+                  key={item.id}
+                  onClick={() => voice.setLang(item.id)}
+                  title={`${item.label} — ${item.note}`}
+                  type="button"
+                >
+                  {item.shortLabel}
+                </button>
+              )
+            })}
+          </div>
+        )}
+
         <button
-          aria-label="Stop generating"
-          className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-[#e7d6cc] bg-[#fff4ee] text-[#b43c12] transition-colors hover:bg-[#fce5d9]"
-          onClick={onStop}
+          aria-label={
+            !voice.supported
+              ? 'Voice input not supported in this browser'
+              : voice.listening
+                ? 'Stop listening'
+                : `Start voice input (${activeLangMeta.label})`
+          }
+          aria-pressed={voice.listening}
+          className={`grid h-10 w-10 shrink-0 place-items-center rounded-full border transition-colors disabled:opacity-40 ${
+            voice.listening
+              ? 'saffron-btn border-transparent'
+              : 'glass-pill'
+          }`}
+          disabled={busy || !voice.supported}
+          onClick={voice.toggle}
+          title={
+            !voice.supported
+              ? 'Voice input is not supported in this browser (use Chrome or Edge).'
+              : voice.listening
+                ? 'Stop listening'
+                : `Speak in ${activeLangMeta.label} (${activeLangMeta.note})`
+          }
           type="button"
         >
-          <Square aria-hidden="true" className="fill-current" size={13} />
+          {voice.supported ? (
+            <Mic aria-hidden="true" size={16} strokeWidth={2.1} />
+          ) : (
+            <MicOff aria-hidden="true" size={15} strokeWidth={2.1} />
+          )}
         </button>
-      ) : (
-        <button
-          aria-label="Send message"
-          className="saffron-btn grid h-10 w-10 shrink-0 place-items-center rounded-full text-white disabled:opacity-40 disabled:shadow-none"
-          disabled={!draft.trim()}
-          type="submit"
-        >
-          <SendHorizontal aria-hidden="true" size={17} strokeWidth={2.2} />
-        </button>
-      )}
-    </form>
+
+        {busy ? (
+          <button
+            aria-label="Stop generating"
+            className="tone-danger grid h-10 w-10 shrink-0 place-items-center rounded-full transition-all hover:brightness-110"
+            onClick={onStop}
+            type="button"
+          >
+            <Square aria-hidden="true" className="fill-current" size={13} />
+          </button>
+        ) : (
+          <button
+            aria-label="Send message"
+            className="saffron-btn grid h-10 w-10 shrink-0 place-items-center rounded-full disabled:opacity-40 disabled:shadow-none"
+            disabled={!draft.trim()}
+            type="submit"
+          >
+            <SendHorizontal aria-hidden="true" size={17} strokeWidth={2.2} />
+          </button>
+        )}
+      </form>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 text-[11px] text-[var(--text-muted)]">
+        <div className="flex items-center gap-2">
+          {voice.supported && (
+            <button
+              aria-label={`Switch voice language (current: ${activeLangMeta.label})`}
+              className="glass-pill rounded-full px-2 py-0.5 text-[10.5px] font-semibold sm:hidden"
+              disabled={busy || voice.listening}
+              onClick={() =>
+                voice.setLang(voice.lang === 'en-IN' ? 'hi-IN' : 'en-IN')
+              }
+              type="button"
+            >
+              Mic: {activeLangMeta.shortLabel}
+            </button>
+          )}
+          <span className="hidden sm:inline">
+            Genie verifies diet, allergens, and prices with live tools.{' '}
+            <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-1 font-mono text-[10px] text-[var(--text-secondary)]">
+              Enter
+            </kbd>{' '}
+            send ·{' '}
+            <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-1 font-mono text-[10px] text-[var(--text-secondary)]">
+              Shift+Enter
+            </kbd>{' '}
+            new line.
+          </span>
+        </div>
+
+        {ttsSupported && (
+          <button
+            aria-label={autoSpeak ? 'Disable auto-speak replies' : 'Enable auto-speak replies'}
+            aria-pressed={autoSpeak}
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+              autoSpeak
+                ? 'tone-accent'
+                : 'glass-pill'
+            }`}
+            onClick={() => onToggleAutoSpeak?.(!autoSpeak)}
+            title="Auto-speak new completed replies (review before ordering)"
+            type="button"
+          >
+            {autoSpeak ? (
+              <Volume2 aria-hidden="true" size={11.5} />
+            ) : (
+              <VolumeX aria-hidden="true" size={11.5} />
+            )}
+            <span>Auto-speak {autoSpeak ? 'on' : 'off'}</span>
+          </button>
+        )}
+      </div>
+    </div>
   )
 })
 
@@ -162,33 +382,36 @@ function EmptyConcierge({ profile, budget, onStarter }) {
   ], [budgetCap, city, dietLabel])
 
   return (
-    <div className="animate-fade-up mx-auto flex min-h-full max-w-[660px] flex-col items-center justify-center px-2 py-8 text-center sm:py-12">
-      <div className="mb-5 grid h-14 w-14 place-items-center rounded-[20px] border border-white/90 bg-gradient-to-br from-[#fff2e8] via-[#fde1ce] to-[#f9cab0] text-[#c04314] shadow-[0_12px_28px_rgba(191,66,20,0.16)]">
-        <Sparkles aria-hidden="true" size={26} strokeWidth={1.9} />
+    <div className="animate-fade-up mx-auto flex min-h-full max-w-[680px] flex-col items-center justify-center px-2 py-8 text-center sm:py-12">
+      <div className="glass-surface mb-5 rounded-[24px] p-2 shadow-[0_14px_36px_var(--accent-glow)]">
+        <BrandMark sizeClass="h-14 w-14 rounded-[18px]" variant="icon" />
       </div>
 
-      <h2 className="font-serif text-[34px] leading-[1.08] tracking-[-0.02em] text-[#211b17] sm:text-[42px]">
+      <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[var(--accent-text)]">
         {greeting}
-        {name ? `, ${name}` : ''}.
+        {name ? `, ${name}` : ''}
+      </p>
+      <h2 className="mt-1.5 text-[32px] font-extrabold leading-[1.1] tracking-[-0.03em] text-[var(--text-primary)] sm:text-[42px]">
+        What are you craving today?
       </h2>
-      <p className="mt-2.5 max-w-[440px] text-[14.5px] leading-6 text-[#64574d]">
-        What are you craving today? I’ll respect your saved preferences and keep your cart in sync as we decide.
+      <p className="mt-2.5 max-w-[460px] text-[14.5px] leading-6 text-[var(--text-secondary)]">
+        Ask by chat or voice in English, Hindi, or Hinglish. I’ll enforce your saved preferences and sync your cart live.
       </p>
 
       <div className="mt-7 grid w-full gap-2.5 text-left sm:grid-cols-2">
         {starters.map(({ icon: Icon, title, prompt }) => (
           <button
-            className="glass-card group flex items-start gap-3 rounded-2xl p-3.5 text-left transition-all hover:-translate-y-[1px] hover:border-[#e6beaa] hover:bg-white/95 hover:shadow-[0_10px_24px_rgba(191,66,20,0.08)]"
+            className="glass-card-interactive group flex items-start gap-3 rounded-2xl p-3.5 text-left"
             key={title}
             onClick={() => onStarter(prompt)}
             type="button"
           >
-            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-[#fff3eb] text-[#c04314] transition-colors group-hover:bg-[#d9521e] group-hover:text-white">
-              <Icon aria-hidden="true" size={15} strokeWidth={2.1} />
+            <span className="tone-accent grid h-9 w-9 shrink-0 place-items-center rounded-xl transition-transform group-hover:scale-105">
+              <Icon aria-hidden="true" size={16} strokeWidth={2.1} />
             </span>
             <span className="min-w-0">
-              <span className="block text-[13px] font-semibold text-[#261f1a]">{title}</span>
-              <span className="mt-0.5 line-clamp-1 block text-[11.5px] text-[#807267]">
+              <span className="block text-[13px] font-bold text-[var(--text-primary)]">{title}</span>
+              <span className="mt-0.5 line-clamp-1 block text-[11.5px] text-[var(--text-muted)]">
                 {prompt}
               </span>
             </span>
@@ -225,8 +448,23 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
   const [conversationId, setConversationId] = useState(null)
   const [busy, setBusy] = useState(false)
   const [accountOpen, setAccountOpen] = useState(false)
+  const [groupInviteCode] = useState(() => extractInviteCodeFromUrl())
+  const [groupOpen, setGroupOpen] = useState(() => Boolean(extractInviteCodeFromUrl()))
   const [requestError, setRequestError] = useState('')
   const [showJumpButton, setShowJumpButton] = useState(false)
+  const [voiceLang, setVoiceLang] = useState('en-IN')
+
+  const voiceOutput = useVoiceOutput({ preferredLang: voiceLang })
+  const stopSpeakingRef = useRef(voiceOutput.stop)
+  const speakRef = useRef(voiceOutput.speak)
+  const autoSpeakRef = useRef(voiceOutput.autoSpeak)
+  const abortVoiceRef = useRef(null)
+
+  useEffect(() => {
+    stopSpeakingRef.current = voiceOutput.stop
+    speakRef.current = voiceOutput.speak
+    autoSpeakRef.current = voiceOutput.autoSpeak
+  }, [voiceOutput.autoSpeak, voiceOutput.speak, voiceOutput.stop])
 
   const messageListRef = useRef(null)
   const messagesRef = useRef(messages)
@@ -267,6 +505,8 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
   )
 
   const cancelPendingActivity = useCallback(() => {
+    abortVoiceRef.current?.()
+    stopSpeakingRef.current?.()
     abortRef.current?.abort()
     abortRef.current = null
     detailAbortRef.current?.abort()
@@ -523,6 +763,8 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
   }, [messages.length, scrollToBottom])
 
   const stopStreaming = useCallback(() => {
+    abortVoiceRef.current?.()
+    stopSpeakingRef.current?.()
     abortRef.current?.abort()
     abortRef.current = null
     if (rafRef.current !== null) {
@@ -641,6 +883,8 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
       if (!message || busyRef.current || messagesLoading) return
 
       const capturedViewToken = viewGuardRef.current.current()
+      abortVoiceRef.current?.()
+      stopSpeakingRef.current?.()
       setBusy(true)
       setRequestError('')
       stickToBottomRef.current = true
@@ -749,6 +993,9 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
                     : item,
                 ),
               )
+              if (autoSpeakRef.current && event.response) {
+                speakRef.current?.(assistantId, event.response)
+              }
             } else if (event.type === 'error') {
               if (rafRef.current !== null) {
                 cancelAnimationFrame(rafRef.current)
@@ -940,22 +1187,20 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
     .join('')
 
   return (
-    <div className="atelier-bg flex h-screen flex-col overflow-hidden text-[#211b17]">
-      {/* Frosted glass top header */}
+    <div className="atelier-bg flex h-screen flex-col overflow-hidden text-[var(--text-primary)]">
+      {/* Frosted blue glass top header */}
       <header className="glass-header z-20 flex h-16 shrink-0 items-center justify-between gap-2 px-3.5 sm:px-5 lg:px-6">
         <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
-          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-[#e56831] to-[#b93d12] text-white shadow-[0_6px_14px_rgba(191,66,20,0.24)]">
-            <Sparkles aria-hidden="true" size={17} strokeWidth={2.2} />
+          <div className="hidden sm:block">
+            <BrandMark sizeClass="h-8" variant="logo" />
           </div>
-          <div className="min-w-0">
-            <h1 className="truncate text-[16px] font-bold leading-tight tracking-[-0.02em] text-[#211b17]">
-              Twiggy Genie
-            </h1>
-            <p className="hidden items-center gap-1 text-[11px] text-[#786b61] sm:flex">
-              <MapPin aria-hidden="true" size={11} />
-              <span className="truncate">{profile.city}</span>
-            </p>
+          <div className="sm:hidden">
+            <BrandMark sizeClass="h-9 w-9" variant="icon" />
           </div>
+          <p className="hidden items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] xl:flex">
+            <MapPin aria-hidden="true" className="text-[var(--accent-text)]" size={11} />
+            <span className="truncate">{profile.city}</span>
+          </p>
         </div>
 
         {/* Saved safety pills (desktop/tablet) */}
@@ -977,18 +1222,18 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             aria-label="Open chat history"
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#e3d9cf] bg-white/85 px-2.5 text-xs font-semibold text-[#332a24] transition-colors hover:bg-white lg:hidden"
+            className="glass-pill inline-flex h-9 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold lg:hidden"
             onClick={() => setHistoryDrawerOpen(true)}
             type="button"
           >
-            <History aria-hidden="true" className="text-[#c04314]" size={15} />
+            <History aria-hidden="true" className="text-[var(--accent-text)]" size={15} />
             <span className="hidden sm:inline">Chats</span>
           </button>
 
           {messages.length > 0 && (
             <button
               aria-label="Start new chat"
-              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#e3d9cf] bg-white/80 px-3 text-xs font-semibold text-[#473c34] transition-colors hover:bg-white hover:text-[#211b17] lg:hidden"
+              className="glass-pill inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-semibold lg:hidden"
               disabled={creatingConversation}
               onClick={startNewChat}
               title="New chat"
@@ -999,17 +1244,31 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
             </button>
           )}
 
+          {/* Group ordering drawer trigger */}
+          <button
+            aria-label="Open group ordering"
+            className="glass-pill inline-flex h-9 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold sm:px-3"
+            onClick={() => setGroupOpen(true)}
+            title="Group ordering"
+            type="button"
+          >
+            <Users aria-hidden="true" className="text-[var(--accent-text)]" size={15} />
+            <span className="hidden sm:inline">Group</span>
+          </button>
+
+          <ThemeToggle />
+
           {/* Mobile / tablet cart drawer trigger */}
           <button
             aria-label="Open cart"
-            className="relative inline-flex h-9 items-center gap-1.5 rounded-full border border-[#e3d9cf] bg-white/85 px-3 text-xs font-semibold text-[#332a24] transition-colors hover:bg-white lg:hidden"
+            className="glass-pill relative inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-semibold lg:hidden"
             onClick={() => setCartDrawerOpen(true)}
             type="button"
           >
-            <ShoppingBag aria-hidden="true" className="text-[#c04314]" size={15} />
+            <ShoppingBag aria-hidden="true" className="text-[var(--accent-text)]" size={15} />
             <span className="hidden sm:inline">Cart</span>
             {itemCount > 0 && (
-              <span className="grid h-5 min-w-5 place-items-center rounded-full bg-[#d9521e] px-1 font-mono text-[10.5px] font-bold text-white">
+              <span className="saffron-btn grid h-5 min-w-5 place-items-center rounded-full px-1 font-mono text-[10.5px] font-bold">
                 {itemCount}
               </span>
             )}
@@ -1017,7 +1276,7 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
 
           <button
             aria-label="Open account preferences"
-            className="grid h-9 w-9 place-items-center rounded-full border border-[#e2d6ca] bg-gradient-to-br from-[#fff5ee] to-[#f7dfd0] text-xs font-bold text-[#9d350f] shadow-[0_2px_6px_rgba(48,32,18,0.06)] transition-transform hover:scale-[1.03]"
+            className="saffron-btn grid h-9 w-9 place-items-center rounded-full text-xs font-bold transition-transform hover:scale-[1.04]"
             onClick={() => setAccountOpen(true)}
             title={profile.name}
             type="button"
@@ -1059,9 +1318,9 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
                 aria-label="Loading conversation"
                 className="mx-auto flex w-full max-w-[820px] flex-col gap-4 py-8"
               >
-                <div className="ml-auto h-12 w-2/3 animate-pulse rounded-2xl bg-[#f1e1d6]" />
-                <div className="h-24 w-4/5 animate-pulse rounded-2xl bg-white/75" />
-                <div className="ml-auto h-10 w-1/2 animate-pulse rounded-2xl bg-[#f1e1d6]" />
+                <div className="skeleton-block ml-auto h-12 w-2/3 animate-pulse rounded-2xl" />
+                <div className="skeleton-block h-24 w-4/5 animate-pulse rounded-2xl" />
+                <div className="skeleton-block ml-auto h-10 w-1/2 animate-pulse rounded-2xl" />
               </div>
             ) : messages.length === 0 ? (
               <EmptyConcierge
@@ -1074,12 +1333,16 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
                 {messages.map((message, index) => (
                   <ChatMessage
                     busy={busy}
+                    isSpeaking={voiceOutput.speakingMessageId === message.id}
                     key={message.id ?? `${message.role}-${index}`}
                     message={message}
                     onReply={sendMessage}
                     onRetry={retryMessage}
+                    onSpeak={voiceOutput.speak}
+                    onStopSpeaking={voiceOutput.stop}
                     onUnauthorized={handleUnauthorized}
                     token={token}
+                    ttsSupported={voiceOutput.supported}
                   />
                 ))}
               </div>
@@ -1091,7 +1354,7 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
             <div className="pointer-events-none absolute bottom-[104px] left-1/2 z-10 -translate-x-1/2">
               <button
                 aria-label="Jump to latest message"
-                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[#dfd4c8] bg-white/92 px-3 py-1.5 text-xs font-semibold text-[#3a3029] shadow-[0_8px_22px_rgba(48,32,18,0.12)] backdrop-blur-md transition-all hover:bg-white"
+                className="glass-surface pointer-events-auto inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition-all hover:brightness-105"
                 onClick={() => scrollToBottom('smooth')}
                 type="button"
               >
@@ -1102,11 +1365,11 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
           )}
 
           {/* Composer footer */}
-          <div className="shrink-0 bg-gradient-to-t from-[#f8f3ed] via-[#f8f3ed]/92 to-transparent px-3.5 pb-4 pt-2 sm:px-6 sm:pb-5 lg:px-8">
+          <div className="composer-footer-fade shrink-0 px-3.5 pb-4 pt-2 sm:px-6 sm:pb-5 lg:px-8">
             <div className="mx-auto w-full max-w-[820px]">
               {requestError && (
                 <div
-                  className="mb-2.5 flex items-center justify-between gap-3 rounded-2xl border border-[#f2cec6] bg-[#fff3f0]/95 px-3.5 py-2 text-xs leading-5 text-[#9c321c] shadow-sm backdrop-blur-sm"
+                  className="tone-danger mb-2.5 flex items-center justify-between gap-3 rounded-2xl px-3.5 py-2 text-xs leading-5 shadow-sm backdrop-blur-sm"
                   role="alert"
                 >
                   <span>{requestError}</span>
@@ -1122,23 +1385,34 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
                 </div>
               )}
 
+              {voiceOutput.notice && (
+                <div
+                  className="tone-warning mb-2 flex items-center justify-between gap-2 rounded-2xl px-3 py-1.5 text-[11.5px] leading-snug"
+                  role="status"
+                >
+                  <span>{voiceOutput.notice}</span>
+                  <button
+                    aria-label="Dismiss playback notice"
+                    className="shrink-0 rounded-md p-0.5 opacity-80 hover:bg-[var(--surface-hover)] hover:opacity-100"
+                    onClick={voiceOutput.clearNotice}
+                    type="button"
+                  >
+                    <X aria-hidden="true" size={12.5} />
+                  </button>
+                </div>
+              )}
+
               <ChatComposer
+                abortVoiceRef={abortVoiceRef}
+                autoSpeak={voiceOutput.autoSpeak}
                 busy={busy || messagesLoading}
+                onBeforeVoiceStart={voiceOutput.stop}
                 onSend={sendMessage}
                 onStop={stopStreaming}
+                onToggleAutoSpeak={voiceOutput.setAutoSpeak}
+                onVoiceLangChange={setVoiceLang}
+                ttsSupported={voiceOutput.supported}
               />
-
-              <p className="mt-2 text-center text-[11px] text-[#8e8075]">
-                Genie verifies diet, allergens, and prices with Twiggy’s live tools. Press{' '}
-                <kbd className="rounded border border-[#ded4ca] bg-white/75 px-1 font-mono text-[10px] text-[#5e5249]">
-                  Enter
-                </kbd>{' '}
-                to send ·{' '}
-                <kbd className="rounded border border-[#ded4ca] bg-white/75 px-1 font-mono text-[10px] text-[#5e5249]">
-                  Shift+Enter
-                </kbd>{' '}
-                for new line.
-              </p>
             </div>
           </div>
         </section>
@@ -1208,6 +1482,16 @@ function ChatScreen({ profile, token, onProfileUpdated, onSignOut }) {
           onQuantityChange={changeQuantity}
         />
       )}
+
+      {/* Group ordering drawer */}
+      <GroupOrderPanel
+        initialInviteCode={groupInviteCode}
+        onClose={() => setGroupOpen(false)}
+        onUnauthorized={handleUnauthorized}
+        open={groupOpen}
+        profile={profile}
+        token={token}
+      />
 
       {/* Account preferences modal */}
       <AccountModal

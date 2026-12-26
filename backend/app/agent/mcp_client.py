@@ -27,6 +27,7 @@ AGENT_TOOL_NAMES = frozenset(
         "get_usual_order",
         "track_order",
         "cancel_order",
+        "group_order",
     }
 )
 _CART_MUTATION_TOOLS = frozenset(

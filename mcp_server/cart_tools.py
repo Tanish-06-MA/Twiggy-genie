@@ -59,7 +59,7 @@ def register_cart_tools(server) -> None:
 
     @server.tool(
         name="update_cart_item",
-        description="Set an existing cart item's exact quantity, rechecking dietary, allergen, budget, restaurant, and opening-hours rules.",
+        description="Set a cart item's exact quantity (>0) under current guardrails.",
         structured_output=True,
     )
     def update_cart_item(
@@ -81,7 +81,7 @@ def register_cart_tools(server) -> None:
 
     @server.tool(
         name="replace_cart_item",
-        description="Atomically replace an existing cart dish with an eligible dish from the same restaurant, preserving its quantity and rechecking cart guardrails.",
+        description="Swap a cart dish for another dish from the same restaurant.",
         structured_output=True,
     )
     def replace_cart_item(
@@ -103,7 +103,7 @@ def register_cart_tools(server) -> None:
 
     @server.tool(
         name="remove_cart_item",
-        description="Remove one dish from the authenticated user's cart; never use update_cart_item with quantity 0.",
+        description="Remove one dish from your cart.",
         structured_output=True,
     )
     def remove_cart_item(

@@ -1,4 +1,3 @@
-
 # Python
 __pycache__/
 *.py[cod]
@@ -32,6 +31,9 @@ dist/
 .DS_Store
 Thumbs.db
 
-.eval-run-836ec1e5ac0844638c44194ae1f288e4.log
+# Generated evaluation artifacts
+.eval-run-*.log
 eval_results.json
+eval_results_*.json
 graph-diff.txt
+structure.txt

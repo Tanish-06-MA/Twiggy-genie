@@ -5,6 +5,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from mcp_server.auth import MCPBearerAuthentication
 from mcp_server.cart_tools import register_cart_tools
+from mcp_server.group_order_tools import register_group_order_tools
 from mcp_server.order_tools import register_order_tools
 from mcp_server.restaurant_tools import register_restaurant_tools
 
@@ -32,6 +33,7 @@ mcp_server = MCPServer("Twiggy Genie", version="1.0.0")
 register_restaurant_tools(mcp_server)
 register_cart_tools(mcp_server)
 register_order_tools(mcp_server)
+register_group_order_tools(mcp_server)
 
 mcp_asgi_app = MCPBearerAuthentication(mcp_server.streamable_http_app(
     streamable_http_path="/mcp",

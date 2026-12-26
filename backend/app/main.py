@@ -15,6 +15,7 @@ from .carts.router import router as carts_router
 from .orders.router import router as orders_router
 from .agent.router import router as agent_router
 from .conversations.router import router as conversations_router
+from .group_orders.router import router as group_orders_router
 
 
 LOCAL_FRONTEND_ORIGINS = (
@@ -70,6 +71,7 @@ app.include_router(carts_router)
 app.include_router(orders_router)
 app.include_router(agent_router)
 app.include_router(conversations_router)
+app.include_router(group_orders_router)
 
 @app.get("/")
 def root():

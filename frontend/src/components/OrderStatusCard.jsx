@@ -8,7 +8,14 @@ import {
   RefreshCw,
   XCircle,
 } from 'lucide-react'
-import { ApiError, cancelOrderRequest, fetchOrderStatus } from '../lib/api.js'
+import {
+  ApiError,
+  cancelOrderRequest,
+  fetchGroupPlacedOrder,
+  fetchOrderStatus,
+  streamGroupPlacedOrderStatus,
+  streamOrderStatus,
+} from '../lib/api.js'
 import { formatMoney } from '../lib/session.js'
 
 const STATUS_STEPS = [
@@ -21,25 +28,34 @@ const STATUS_STEPS = [
 
 const TERMINAL_STATUSES = new Set(['delivered', 'cancelled'])
 const CANCELLABLE_STATUSES = new Set(['placed', 'accepted'])
+const RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000]
 
-const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onUnauthorized }) {
+const OrderStatusCard = memo(function OrderStatusCard({
+  initialOrder,
+  token,
+  onUnauthorized,
+  groupId = null,
+  allowCancel = true,
+}) {
   const [order, setOrder] = useState(initialOrder)
   const [refreshing, setRefreshing] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [error, setError] = useState('')
 
-  const orderId = order?.order_id
+  const orderId = initialOrder?.order_id ?? order?.order_id
   const currentStatus = (order?.status ?? 'placed').toLowerCase()
   const isTerminal = TERMINAL_STATUSES.has(currentStatus)
-  const canCancel = CANCELLABLE_STATUSES.has(currentStatus)
+  const canCancel = allowCancel && CANCELLABLE_STATUSES.has(currentStatus)
 
   const refresh = useCallback(async (signal) => {
-    if (!orderId || !token) return
+    if ((!orderId && !groupId) || !token) return
     setRefreshing(true)
     setError('')
     try {
-      const latest = await fetchOrderStatus(orderId, token, signal)
+      const latest = groupId
+        ? await fetchGroupPlacedOrder(groupId, token, signal)
+        : await fetchOrderStatus(orderId, token, signal)
       setOrder(latest)
     } catch (err) {
       if (err?.name === 'AbortError') return
@@ -51,19 +67,70 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
     } finally {
       setRefreshing(false)
     }
-  }, [orderId, token, onUnauthorized])
+  }, [groupId, orderId, token, onUnauthorized])
 
   useEffect(() => {
-    if (!orderId || !token || isTerminal) return
-    const controller = new AbortController()
-    const timer = window.setInterval(() => {
-      if (!document.hidden) refresh(controller.signal)
-    }, 15000)
-    return () => {
-      window.clearInterval(timer)
-      controller.abort()
+    if ((!orderId && !groupId) || !token || isTerminal) return
+    let active = true
+    let controller = null
+    let reconnectTimer = null
+    let attempt = 0
+    let reachedTerminal = false
+
+    const scheduleReconnect = () => {
+      if (!active || reachedTerminal) return
+      const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)]
+      attempt += 1
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null
+        connect()
+      }, delay)
     }
-  }, [orderId, token, isTerminal, refresh])
+
+    const connect = async () => {
+      if (!active || reachedTerminal) return
+      controller = new AbortController()
+      try {
+        const streamFn = groupId ? streamGroupPlacedOrderStatus : streamOrderStatus
+        const streamTarget = groupId ?? orderId
+        await streamFn(streamTarget, token, {
+          signal: controller.signal,
+          onStatus: (latest) => {
+            if (!active) return
+            attempt = 0
+            setError('')
+            setOrder(latest)
+            if (TERMINAL_STATUSES.has((latest?.status ?? '').toLowerCase())) {
+              reachedTerminal = true
+            }
+          },
+        })
+        if (active && !reachedTerminal) {
+          scheduleReconnect()
+        }
+      } catch (err) {
+        if (!active || err?.name === 'AbortError') return
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorized?.()
+          return
+        }
+        if (err instanceof ApiError && err.status === 404) {
+          setError(err.message)
+          return
+        }
+        setError(err.message)
+        scheduleReconnect()
+      }
+    }
+
+    connect()
+
+    return () => {
+      active = false
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+      controller?.abort()
+    }
+  }, [groupId, orderId, token, isTerminal, onUnauthorized])
 
   async function handleCancel() {
     setCancelling(true)
@@ -90,14 +157,12 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
   const items = Array.isArray(order?.items) ? order.items : []
 
   return (
-    <div className="mt-3 overflow-hidden rounded-2xl border border-[#dce8df] bg-gradient-to-br from-[#f6fbf7] via-white to-[#fcf8f3] p-4 shadow-[0_6px_18px_rgba(31,114,77,0.06)]">
+    <div className="glass-card mt-3 overflow-hidden rounded-2xl p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex items-center gap-2.5">
           <div
             className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${
-              currentStatus === 'cancelled'
-                ? 'bg-[#fceae6] text-[#a9321b]'
-                : 'bg-[#e3f3e9] text-[#1c6d49]'
+              currentStatus === 'cancelled' ? 'tone-danger' : 'tone-success'
             }`}
           >
             {currentStatus === 'cancelled' ? (
@@ -108,20 +173,24 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold text-[#211b17]">
-                {currentStatus === 'cancelled' ? 'Order cancelled' : 'Order confirmed'}
+              <span className="text-sm font-semibold text-[var(--text-primary)]">
+                {currentStatus === 'cancelled'
+                  ? 'Order cancelled'
+                  : currentStatus === 'delivered'
+                    ? 'Order delivered'
+                    : 'Order confirmed'}
               </span>
-              <span className="rounded-full border border-[#e3dbd1] bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-[#52463e]">
+              <span className="glass-pill rounded-full px-2 py-0.5 font-mono text-[11px] font-medium">
                 #{orderId}
               </span>
             </div>
-            <p className="text-xs text-[#695d54]">{restaurantName}</p>
+            <p className="text-xs text-[var(--text-secondary)]">{restaurantName}</p>
           </div>
         </div>
 
         <button
           aria-label="Refresh order status"
-          className="inline-flex items-center gap-1 rounded-full border border-[#e2d8ce] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#534840] transition-colors hover:bg-[#faf6f1] disabled:opacity-50"
+          className="glass-pill inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium disabled:opacity-50"
           disabled={refreshing}
           onClick={() => refresh()}
           type="button"
@@ -144,7 +213,9 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
                     <span
                       aria-hidden="true"
                       className={`absolute left-0 right-1/2 top-1/2 h-[2px] -translate-y-1/2 rounded-full ${
-                        activeIndex >= index ? 'bg-[#2a865c]' : 'bg-[#e6ddd4]'
+                        activeIndex >= index
+                          ? 'bg-gradient-to-r from-[var(--accent-start)] to-[var(--accent-cyan)]'
+                          : 'bg-[var(--border-subtle)]'
                       }`}
                     />
                   )}
@@ -152,17 +223,19 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
                     <span
                       aria-hidden="true"
                       className={`absolute left-1/2 right-0 top-1/2 h-[2px] -translate-y-1/2 rounded-full ${
-                        activeIndex > index ? 'bg-[#2a865c]' : 'bg-[#e6ddd4]'
+                        activeIndex > index
+                          ? 'bg-gradient-to-r from-[var(--accent-cyan)] to-[var(--accent-start)]'
+                          : 'bg-[var(--border-subtle)]'
                       }`}
                     />
                   )}
                   <span
                     className={`relative z-10 grid h-6 w-6 place-items-center rounded-full border transition-all ${
                       isCurrent
-                        ? 'border-[#1f724d] bg-[#1f724d] text-white shadow-[0_0_0_3px_rgba(31,114,77,0.16)]'
+                        ? 'saffron-btn border-transparent text-white shadow-[0_0_0_3px_var(--accent-soft)]'
                         : isDone
-                          ? 'border-[#2a865c] bg-[#e3f3e9] text-[#1c6d49]'
-                          : 'border-[#e0d6cb] bg-white text-[#a19489]'
+                          ? 'tone-success'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-input)] text-[var(--text-muted)]'
                     }`}
                   >
                     <Icon aria-hidden="true" size={12} strokeWidth={2.2} />
@@ -171,10 +244,10 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
                 <span
                   className={`text-[10px] leading-tight ${
                     isCurrent
-                      ? 'font-semibold text-[#185b3d]'
+                      ? 'font-semibold text-[var(--accent-text)]'
                       : isDone
-                        ? 'font-medium text-[#3b322b]'
-                        : 'text-[#8c7f75]'
+                        ? 'font-medium text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)]'
                   }`}
                 >
                   {step.label}
@@ -186,20 +259,22 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
       )}
 
       {items.length > 0 && (
-        <ul className="mt-3.5 divide-y divide-[#eee6dd] rounded-xl border border-[#ece3da] bg-white/80 px-3 py-1 text-xs">
+        <ul className="mt-3.5 divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 py-1 text-xs backdrop-blur-md">
           {items.map((item, idx) => (
             <li className="flex items-center justify-between gap-2 py-1.5" key={item.dish_id ?? idx}>
-              <span className="truncate text-[#332a24]">
-                <span className="font-semibold tabular-nums text-[#75685e]">{item.quantity}×</span>{' '}
+              <span className="truncate text-[var(--text-primary)]">
+                <span className="font-semibold tabular-nums text-[var(--text-muted)]">
+                  {item.quantity}×
+                </span>{' '}
                 {item.name}
               </span>
-              <span className="shrink-0 font-mono tabular-nums text-[#52463e]">
+              <span className="shrink-0 font-mono tabular-nums text-[var(--text-secondary)]">
                 {formatMoney(item.line_total)}
               </span>
             </li>
           ))}
           {order?.subtotal !== undefined && (
-            <li className="flex items-center justify-between py-2 font-semibold text-[#211b17]">
+            <li className="flex items-center justify-between py-2 font-semibold text-[var(--text-primary)]">
               <span>Total</span>
               <span className="font-mono tabular-nums">{formatMoney(order.subtotal)}</span>
             </li>
@@ -208,7 +283,7 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
       )}
 
       {error && (
-        <p className="mt-2.5 rounded-lg bg-[#fff0ec] px-2.5 py-1.5 text-xs text-[#9e2f19]" role="alert">
+        <p className="tone-danger mt-2.5 rounded-lg px-2.5 py-1.5 text-xs" role="alert">
           {error}
         </p>
       )}
@@ -217,9 +292,9 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
         <div className="mt-3 flex items-center justify-end gap-2">
           {confirmCancel ? (
             <>
-              <span className="text-xs text-[#695d54]">Cancel this order?</span>
+              <span className="text-xs text-[var(--text-secondary)]">Cancel this order?</span>
               <button
-                className="rounded-lg bg-[#b93319] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#9c2812] disabled:opacity-50"
+                className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
                 disabled={cancelling}
                 onClick={handleCancel}
                 type="button"
@@ -227,7 +302,7 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
                 {cancelling ? 'Cancelling…' : 'Yes, cancel'}
               </button>
               <button
-                className="rounded-lg border border-[#dfd5ca] bg-white px-2.5 py-1.5 text-xs font-medium text-[#4a4038] hover:bg-[#faf6f1]"
+                className="glass-pill rounded-lg px-2.5 py-1.5 text-xs font-medium"
                 disabled={cancelling}
                 onClick={() => setConfirmCancel(false)}
                 type="button"
@@ -237,7 +312,7 @@ const OrderStatusCard = memo(function OrderStatusCard({ initialOrder, token, onU
             </>
           ) : (
             <button
-              className="rounded-lg border border-[#edd2cb] bg-white px-3 py-1.5 text-xs font-medium text-[#a3321b] transition-colors hover:bg-[#fff3ef]"
+              className="tone-danger rounded-lg px-3 py-1.5 text-xs font-medium transition-opacity hover:opacity-85"
               onClick={() => setConfirmCancel(true)}
               type="button"
             >

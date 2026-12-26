@@ -76,12 +76,42 @@ def _owned_order_statement(order_id: int, user_id: int):
     )
 
 
+def _target_status_index(
+    order: Order,
+    *,
+    now: datetime | None = None,
+    step_seconds: int | None = None,
+) -> int | None:
+    if order.status in {"cancelled", "delivered"} or order.status not in ORDER_STATUS_SEQUENCE:
+        return None
+    step = step_seconds if step_seconds is not None else _configured_step_seconds()
+    if step < 1:
+        raise ValueError("Status step duration must be positive.")
+    elapsed = max(0.0, ((now or datetime.utcnow()) - order.created_at).total_seconds())
+    target_index = min(int(elapsed // step), len(ORDER_STATUS_SEQUENCE) - 1)
+    if target_index <= ORDER_STATUS_SEQUENCE.index(order.status):
+        return None
+    return target_index
+
+
 def get_order(db: Session, current_user: User, order_id: int) -> Order | None:
-    order = db.scalar(_owned_order_statement(order_id, current_user.id).with_for_update())
-    if order is not None and advance_order_status(order):
+    # Read without FOR UPDATE first so non-advancing reads (and SSE polls) never
+    # hold row locks that would block concurrent cancellation or pool connections.
+    order = db.scalar(_owned_order_statement(order_id, current_user.id))
+    if order is None:
+        return None
+    if _target_status_index(order) is None:
+        return order
+
+    locked = db.scalar(_owned_order_statement(order_id, current_user.id).with_for_update())
+    if locked is None:
+        db.rollback()
+        return None
+    if advance_order_status(locked):
         db.commit()
-        return db.scalar(_owned_order_statement(order_id, current_user.id))
-    return order
+    else:
+        db.rollback()
+    return db.scalar(_owned_order_statement(order_id, current_user.id))
 
 
 def list_orders(

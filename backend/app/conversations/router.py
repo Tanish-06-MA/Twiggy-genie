@@ -83,6 +83,7 @@ class ConversationMessageResponse(BaseModel):
     sequence: int
     turn_id: UUID
     confirmable: bool = False
+    order_result: dict | None = None
 
 
 class ConversationDetailResponse(ConversationSummaryResponse):
@@ -171,6 +172,7 @@ def get_conversation(
                 sequence=msg.sequence,
                 turn_id=msg.turn_id,
                 confirmable=msg.confirmable,
+                order_result=msg.order_result,
             )
             for msg in detail.messages
         ],

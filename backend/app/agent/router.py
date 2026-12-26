@@ -39,7 +39,10 @@ from backend.app.models.user import User
 from backend.app.repositories.agent_conversations import (
     ConversationNotFound,
     TurnAlreadyRunning,
+    extract_authoritative_order_id,
 )
+from backend.app.schemas.tracking import OrderTrackingResponse
+from backend.app.services.order_tracking import get_order, order_response
 from backend.app.services.agent_conversation_context import (
     ContextBudgetExceeded,
     ConversationContextBuilder,
@@ -238,11 +241,16 @@ async def _chat_impl(
         order_result: dict[str, Any] | None = None,
         placement_attempted: bool = False,
     ) -> AgentChatResponse:
+        additional_kwargs: dict[str, Any] = {}
+        if isinstance(order_result, dict):
+            raw_order_id = order_result.get("order_id")
+            if isinstance(raw_order_id, int) and not isinstance(raw_order_id, bool) and raw_order_id > 0:
+                additional_kwargs["order_id"] = raw_order_id
         persistence.append_messages(
             conversation_id,
             current_user.id,
             turn_id,
-            [AIMessage(content=response_text)],
+            [AIMessage(content=response_text, additional_kwargs=additional_kwargs)],
         )
         persistence.complete_turn(conversation_id, current_user.id, turn_id)
         return AgentChatResponse(
@@ -466,6 +474,7 @@ async def _chat_impl(
 
         generated_messages = list(agent_run.messages[len(model_messages):])
         receipt = agent_run.preview_receipt
+        turn_order_result: dict[str, Any] | None = None
         if receipt is not None:
             response_text = format_preview_for_confirmation(receipt)
             # Drop any trailing non-tool-call AIMessage so only the authoritative
@@ -489,6 +498,29 @@ async def _chat_impl(
             if response_message is None:
                 raise HTTPException(status_code=502, detail="The agent returned no response.")
             response_text = _response_text(response_message)
+            tracked_order_id = extract_authoritative_order_id(generated_messages)
+            if tracked_order_id is not None:
+                with persistence._session_factory() as order_db:
+                    tracked_order = get_order(order_db, current_user, tracked_order_id)
+                    if tracked_order is not None:
+                        turn_order_result = OrderTrackingResponse.model_validate(
+                            order_response(tracked_order)
+                        ).model_dump(mode="json")
+                if (
+                    turn_order_result is not None
+                    and generated_messages
+                    and isinstance(generated_messages[-1], AIMessage)
+                    and not generated_messages[-1].tool_calls
+                ):
+                    last_ai = generated_messages[-1]
+                    generated_messages[-1] = last_ai.model_copy(
+                        update={
+                            "additional_kwargs": {
+                                **(last_ai.additional_kwargs or {}),
+                                "order_id": tracked_order_id,
+                            }
+                        }
+                    )
 
         if generated_messages:
             persistence.append_messages(
@@ -511,6 +543,7 @@ async def _chat_impl(
             request_id=payload.request_id,
             response=response_text,
             trace=trace,
+            order_result=turn_order_result,
         )
     except BaseException as exc:
         # Persist only stable error codes. No transaction spans model/MCP work.

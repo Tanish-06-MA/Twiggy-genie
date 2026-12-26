@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { Check, LogOut, MapPin, Pencil, ShieldCheck, UserRound, Wallet, X } from 'lucide-react'
 import { updateProfile } from '../lib/api.js'
 import { formatDietLabel, formatMoney } from '../lib/session.js'
+import BrandMark from './BrandMark.jsx'
+import ThemeToggle from './ThemeToggle.jsx'
 
 const DIET_OPTIONS = [
   { label: 'Veg', value: 'veg' },
@@ -160,28 +162,28 @@ function AccountModalContent({
     <div
       aria-labelledby="account-modal-title"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#211811]/30 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--surface-overlay)] p-4 backdrop-blur-md"
       onClick={(event) => {
         if (event.target === event.currentTarget && !saving) onClose()
       }}
       role="dialog"
     >
-      <section className="animate-modal-in max-h-[92vh] w-full max-w-md overflow-y-auto rounded-3xl border border-white/80 bg-[#fffdfa]/95 shadow-[0_24px_64px_rgba(33,24,17,0.18)] backdrop-blur-2xl">
-        <div className="flex items-start justify-between border-b border-[#efe6dd] bg-gradient-to-br from-[#fff3ea] via-white to-[#f2f8f4] px-6 py-5">
+      <section className="glass-surface-strong animate-modal-in max-h-[92vh] w-full max-w-md overflow-y-auto rounded-[28px]">
+        <div className="flex items-start justify-between border-b border-[var(--border-subtle)] bg-gradient-to-br from-[var(--accent-soft)] via-transparent to-[var(--info-bg)] px-6 py-5">
           <div className="flex items-center gap-3.5">
-            <div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-gradient-to-br from-[#e05d28] to-[#b93d12] text-base font-bold text-white shadow-[0_6px_16px_rgba(191,66,20,0.24)]">
+            <div className="saffron-btn grid h-12 w-12 shrink-0 place-items-center rounded-2xl text-base font-bold">
               {initials}
             </div>
             <div className="min-w-0">
-              <h2 className="truncate text-lg font-bold tracking-[-0.02em] text-[#211b17]" id="account-modal-title">
+              <h2 className="truncate text-lg font-bold tracking-[-0.02em] text-[var(--text-primary)]" id="account-modal-title">
                 {profile.name}
               </h2>
-              <p className="truncate text-xs text-[#6e6157]">{profile.email}</p>
+              <p className="truncate text-xs text-[var(--text-muted)]">{profile.email}</p>
             </div>
           </div>
           <button
             aria-label="Close account modal"
-            className="grid h-8 w-8 place-items-center rounded-full text-[#6e6157] transition-colors hover:bg-black/5 hover:text-[#211b17] disabled:opacity-50"
+            className="grid h-8 w-8 place-items-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
             disabled={saving}
             onClick={onClose}
             type="button"
@@ -191,9 +193,14 @@ function AccountModalContent({
         </div>
 
         <div className="px-6 py-5">
+          <div className="mb-4 flex items-center justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3.5 py-2.5">
+            <BrandMark sizeClass="h-6" variant="logo" />
+            <ThemeToggle showLabel />
+          </div>
+
           {savedNotice && (
             <p
-              className="mb-3 rounded-xl border border-[#cce7d7] bg-[#eff8f3] px-3 py-2 text-xs leading-relaxed text-[#1f6a48]"
+              className="tone-success mb-3 rounded-xl px-3 py-2 text-xs leading-relaxed"
               role="status"
             >
               {savedNotice}
@@ -201,7 +208,7 @@ function AccountModalContent({
           )}
           {error && (
             <p
-              className="mb-3 rounded-xl border border-[#f2cec6] bg-[#fff3f0] px-3 py-2 text-xs leading-relaxed text-[#a12f19]"
+              className="tone-danger mb-3 rounded-xl px-3 py-2 text-xs leading-relaxed"
               role="alert"
             >
               {error}
@@ -211,11 +218,11 @@ function AccountModalContent({
           {editing ? (
             <form className="space-y-4" onSubmit={handleSave}>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#5c5048]" htmlFor="profile-name">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]" htmlFor="profile-name">
                   Name
                 </label>
                 <input
-                  className="h-10 w-full rounded-xl border border-[#e3d9cf] bg-white px-3 text-sm text-[#211b17] outline-none transition-all focus:border-[#d9521e] focus:ring-4 focus:ring-[#d9521e]/12"
+                  className="glass-input h-10 w-full rounded-xl px-3 text-sm"
                   disabled={saving}
                   id="profile-name"
                   maxLength={100}
@@ -227,11 +234,11 @@ function AccountModalContent({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#5c5048]" htmlFor="profile-city">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]" htmlFor="profile-city">
                   City
                 </label>
                 <input
-                  className="h-10 w-full rounded-xl border border-[#e3d9cf] bg-white px-3 text-sm text-[#211b17] outline-none transition-all focus:border-[#d9521e] focus:ring-4 focus:ring-[#d9521e]/12"
+                  className="glass-input h-10 w-full rounded-xl px-3 text-sm"
                   disabled={saving}
                   id="profile-city"
                   maxLength={50}
@@ -243,11 +250,11 @@ function AccountModalContent({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#5c5048]" htmlFor="profile-budget">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]" htmlFor="profile-budget">
                   Default budget (INR)
                 </label>
                 <input
-                  className="h-10 w-full rounded-xl border border-[#e3d9cf] bg-white px-3 text-sm text-[#211b17] outline-none transition-all focus:border-[#d9521e] focus:ring-4 focus:ring-[#d9521e]/12"
+                  className="glass-input h-10 w-full rounded-xl px-3 font-mono text-sm"
                   disabled={saving}
                   id="profile-budget"
                   min="1"
@@ -260,17 +267,17 @@ function AccountModalContent({
               </div>
 
               <fieldset className="space-y-2">
-                <legend className="text-xs font-medium text-[#5c5048]">Diet preference</legend>
+                <legend className="text-xs font-medium text-[var(--text-secondary)]">Diet preference</legend>
                 <div className="flex flex-wrap gap-2">
                   {DIET_OPTIONS.map((option) => {
                     const selected = draft.diet === option.value
                     return (
                       <button
                         aria-pressed={selected}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all ${
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-all ${
                           selected
-                            ? 'border-[#1f724d] bg-[#ecf7f1] text-[#185b3d]'
-                            : 'border-[#e4dbd2] bg-white text-[#493f37] hover:border-[#d4c8bc]'
+                            ? 'tone-success'
+                            : 'border-[var(--border-subtle)] bg-[var(--surface-input)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
                         }`}
                         disabled={saving}
                         key={option.value}
@@ -286,7 +293,7 @@ function AccountModalContent({
               </fieldset>
 
               <fieldset className="space-y-2">
-                <legend className="text-xs font-medium text-[#5c5048]">Allergens avoided</legend>
+                <legend className="text-xs font-medium text-[var(--text-secondary)]">Allergens avoided</legend>
                 <div className="flex flex-wrap gap-2">
                   {allergenOptions.map((option) => {
                     const selected = draft.allergens.some(
@@ -295,10 +302,10 @@ function AccountModalContent({
                     return (
                       <button
                         aria-pressed={selected}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all ${
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-all ${
                           selected
-                            ? 'border-[#d34053] bg-[#fff1f3] text-[#a52235]'
-                            : 'border-[#e4dbd2] bg-white text-[#493f37] hover:border-[#d4c8bc]'
+                            ? 'tone-danger'
+                            : 'border-[var(--border-subtle)] bg-[var(--surface-input)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
                         }`}
                         disabled={saving}
                         key={option}
@@ -313,13 +320,13 @@ function AccountModalContent({
                 </div>
               </fieldset>
 
-              <p className="rounded-xl bg-[#f5efe8]/80 px-3 py-2 text-[11.5px] leading-5 text-[#6d6056]">
+              <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 py-2 text-[11.5px] leading-5 text-[var(--text-muted)]">
                 Email cannot be changed here. Orders above ₹2,000 still require extra confirmation regardless of budget.
               </p>
 
               <div className="mt-4 flex gap-2.5">
                 <button
-                  className="flex-1 rounded-xl border border-[#e5dbd1] bg-white px-4 py-2.5 text-sm font-semibold text-[#332a24] transition-colors hover:bg-[#faf6f1] disabled:opacity-60"
+                  className="glass-pill flex-1 rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-60"
                   disabled={saving}
                   onClick={cancelEdit}
                   type="button"
@@ -327,7 +334,7 @@ function AccountModalContent({
                   Cancel
                 </button>
                 <button
-                  className="saffron-btn flex-1 rounded-xl px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
+                  className="saffron-btn flex-1 rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-60"
                   disabled={saving}
                   type="submit"
                 >
@@ -338,11 +345,11 @@ function AccountModalContent({
           ) : (
             <>
               <div className="mb-3 flex items-center justify-between gap-2">
-                <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#8a7c71]">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]">
                   Saved ordering preferences
                 </p>
                 <button
-                  className="inline-flex items-center gap-1 rounded-full border border-[#e5dbd1] bg-white px-2.5 py-1 text-xs font-semibold text-[#473c34] transition-colors hover:bg-[#faf6f1]"
+                  className="glass-pill inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
                   onClick={startEdit}
                   type="button"
                 >
@@ -351,34 +358,34 @@ function AccountModalContent({
                 </button>
               </div>
 
-              <dl className="divide-y divide-[#f0e8df] rounded-2xl border border-[#ece3d9] bg-white px-4">
+              <dl className="divide-y divide-[var(--border-subtle)] rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-4">
                 {rows.map(({ icon: Icon, label, value }) => (
                   <div className="flex items-center justify-between gap-4 py-3" key={label}>
-                    <dt className="inline-flex items-center gap-2 text-sm text-[#706359]">
-                      <Icon aria-hidden="true" className="text-[#9e8f83]" size={15} />
+                    <dt className="inline-flex items-center gap-2 text-sm text-[var(--text-muted)]">
+                      <Icon aria-hidden="true" className="text-[var(--accent-text)]" size={15} />
                       <span>{label}</span>
                     </dt>
-                    <dd className="break-words text-right text-sm font-semibold text-[#2a221d]">
+                    <dd className="break-words text-right text-sm font-semibold text-[var(--text-primary)]">
                       {value}
                     </dd>
                   </div>
                 ))}
               </dl>
 
-              <p className="mt-3 rounded-xl bg-[#eff8f3] px-3 py-2 text-xs leading-relaxed text-[#1f6a48]">
+              <p className="tone-success mt-3 rounded-xl px-3 py-2 text-xs leading-relaxed">
                 These restrictions are enforced on the server for every restaurant search, menu view, and cart update.
               </p>
 
               <div className="mt-5 flex gap-2.5">
                 <button
-                  className="flex-1 rounded-xl border border-[#e5dbd1] bg-white px-4 py-2.5 text-sm font-semibold text-[#332a24] transition-colors hover:bg-[#faf6f1]"
+                  className="glass-pill flex-1 rounded-xl px-4 py-2.5 text-sm font-semibold"
                   onClick={onClose}
                   type="button"
                 >
                   Done
                 </button>
                 <button
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#f0d2cb] bg-[#fff4f1] px-4 py-2.5 text-sm font-semibold text-[#a5311a] transition-colors hover:bg-[#fde8e2]"
+                  className="tone-danger inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-semibold transition-all hover:brightness-110"
                   onClick={() => {
                     onClose()
                     onSignOut()

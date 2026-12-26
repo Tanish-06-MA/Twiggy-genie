@@ -5,9 +5,11 @@ import {
   Copy,
   RotateCcw,
   ShieldAlert,
-  Sparkles,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react'
+import BrandMark from './BrandMark.jsx'
 import MessageMarkdown from './MessageMarkdown.jsx'
 import OrderStatusCard from './OrderStatusCard.jsx'
 import { LiveToolStrip, TraceSummary } from './ToolExecutionBar.jsx'
@@ -19,12 +21,12 @@ function ThinkingState() {
   return (
     <span
       aria-label="Twiggy Genie is thinking"
-      className="inline-flex items-center gap-2 py-0.5 text-xs font-medium text-[#75675c]"
+      className="inline-flex items-center gap-2 py-0.5 text-xs font-medium text-[var(--text-secondary)]"
     >
       <span className="inline-flex items-center gap-1">
-        <span className="genie-dot h-1.5 w-1.5 rounded-full bg-[#d9521e]" />
-        <span className="genie-dot h-1.5 w-1.5 rounded-full bg-[#d9521e]" />
-        <span className="genie-dot h-1.5 w-1.5 rounded-full bg-[#d9521e]" />
+        <span className="genie-dot h-1.5 w-1.5 rounded-full bg-[var(--accent-cyan)]" />
+        <span className="genie-dot h-1.5 w-1.5 rounded-full bg-[var(--accent-start)]" />
+        <span className="genie-dot h-1.5 w-1.5 rounded-full bg-[var(--accent-indigo)]" />
       </span>
       <span>Curating your answer…</span>
     </span>
@@ -33,14 +35,14 @@ function ThinkingState() {
 
 function PreviewConfirmationActions({ disabled, onReply }) {
   return (
-    <div className="mt-3.5 rounded-2xl border border-[#f2d2be] bg-gradient-to-br from-[#fff7f2] to-[#fffcfa] p-3.5">
-      <div className="mb-2.5 flex items-center gap-2 text-xs font-medium text-[#8b3816]">
+    <div className="mt-3.5 rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-3.5">
+      <div className="mb-2.5 flex items-center gap-2 text-xs font-semibold text-[var(--accent-text)]">
         <ShieldAlert aria-hidden="true" size={14} strokeWidth={2.2} />
         <span>Review the summary above before placing your order</span>
       </div>
       <div className="flex flex-wrap gap-2">
         <button
-          className="saffron-btn inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-55"
+          className="saffron-btn inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-55"
           disabled={disabled}
           onClick={() => onReply('YES')}
           type="button"
@@ -49,7 +51,7 @@ function PreviewConfirmationActions({ disabled, onReply }) {
           Confirm order
         </button>
         <button
-          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#e3d7cb] bg-white px-4 py-2.5 text-sm font-medium text-[#4a3f37] transition-colors hover:bg-[#faf6f1] disabled:opacity-55"
+          className="glass-pill inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-55"
           disabled={disabled}
           onClick={() => onReply('NO')}
           type="button"
@@ -69,6 +71,10 @@ const ChatMessage = memo(function ChatMessage({
   onReply,
   onRetry,
   onUnauthorized,
+  ttsSupported = false,
+  isSpeaking = false,
+  onSpeak,
+  onStopSpeaking,
 }) {
   const [copied, setCopied] = useState(false)
   const isUser = message.role === 'user'
@@ -91,8 +97,8 @@ const ChatMessage = memo(function ChatMessage({
 
   if (isUser) {
     return (
-      <div className="animate-fade-up flex justify-end">
-        <article className="max-w-[min(560px,86%)] rounded-[20px] rounded-br-md bg-gradient-to-br from-[#e2612b] to-[#c44517] px-4 py-3 text-[14px] leading-relaxed text-white shadow-[0_8px_20px_rgba(191,66,20,0.2)]">
+      <div className="animate-fade-up flex justify-end pl-10">
+        <article className="user-bubble max-w-[min(520px,88%)] rounded-[22px] rounded-br-[6px] px-4 py-3 text-[14px] leading-relaxed tracking-[-0.005em]">
           <p className="whitespace-pre-wrap break-words">{message.text}</p>
         </article>
       </div>
@@ -100,18 +106,28 @@ const ChatMessage = memo(function ChatMessage({
   }
 
   return (
-    <div className="animate-fade-up group flex items-start gap-2.5 sm:gap-3">
-      <div
-        aria-hidden="true"
-        className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-white/90 bg-gradient-to-br from-[#fff2e9] to-[#f9d8c3] text-[#c04314] shadow-[0_3px_10px_rgba(191,66,20,0.12)]"
-      >
-        <Sparkles size={15} strokeWidth={2.2} />
-      </div>
+    <div className="animate-fade-up group flex items-start gap-2.5 pr-4 sm:gap-3 sm:pr-8">
+      <BrandMark
+        alt="Genie"
+        className="mt-1 rounded-xl border border-[var(--border-glass)] shadow-[0_6px_18px_var(--accent-glow)]"
+        sizeClass="h-8 w-8"
+        variant="icon"
+      />
 
-      <div className="min-w-0 max-w-[min(760px,calc(100%-44px))] flex-1">
+      <div className="min-w-0 max-w-[min(740px,calc(100%-44px))] flex-1">
+        <div className="mb-1 flex items-center gap-1.5 pl-1">
+          <span className="text-[11px] font-semibold tracking-[0.01em] text-[var(--text-secondary)]">
+            Genie
+          </span>
+          <span aria-hidden="true" className="h-1 w-1 rounded-full bg-[var(--accent-cyan)] opacity-80" />
+          <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
+            AI concierge
+          </span>
+        </div>
+
         <article
-          className={`glass-card rounded-[22px] rounded-tl-md px-4 py-3.5 sm:px-5 sm:py-4 ${
-            message.failed ? 'border-[#efc9c0] bg-[#fffaf8]/95' : ''
+          className={`assistant-bubble rounded-[22px] rounded-tl-[6px] px-4 py-3.5 sm:px-5 sm:py-4 ${
+            message.failed ? '!border-[var(--danger-border)]' : ''
           }`}
         >
           {message.streaming && <LiveToolStrip tools={message.tools} />}
@@ -125,6 +141,7 @@ const ChatMessage = memo(function ChatMessage({
           {message.orderResult?.order_id && (
             <OrderStatusCard
               initialOrder={message.orderResult}
+              key={message.orderResult.order_id}
               onUnauthorized={onUnauthorized}
               token={token}
             />
@@ -135,10 +152,10 @@ const ChatMessage = memo(function ChatMessage({
           )}
 
           {message.failed && (
-            <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[#f0dcd7] pt-2.5">
+            <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[var(--danger-border)] pt-2.5">
               {message.clientRequestId && message.userMessageId && (
                 <button
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#ecc4bb] bg-[#fff2ee] px-3 py-1.5 text-xs font-semibold text-[#9e2f19] transition-colors hover:bg-[#fce4dd] disabled:opacity-50"
+                  className="tone-danger inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all hover:brightness-110 disabled:opacity-50"
                   disabled={busy}
                   onClick={() => onRetry(message)}
                   type="button"
@@ -154,10 +171,46 @@ const ChatMessage = memo(function ChatMessage({
         </article>
 
         {!message.streaming && message.text && (
-          <div className="mt-1 flex items-center gap-2 pl-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          <div
+            className={`mt-1 flex items-center gap-1.5 pl-1 transition-opacity ${
+              isSpeaking
+                ? 'opacity-100'
+                : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+            }`}
+          >
+            {ttsSupported && !message.failed && (
+              <button
+                aria-label={isSpeaking ? 'Stop speaking response' : 'Listen to response'}
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                  isSpeaking
+                    ? 'tone-accent'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                }`}
+                onClick={() => {
+                  if (isSpeaking) {
+                    onStopSpeaking?.()
+                  } else {
+                    onSpeak?.(message.id, message.text)
+                  }
+                }}
+                type="button"
+              >
+                {isSpeaking ? (
+                  <>
+                    <VolumeX aria-hidden="true" size={11.5} />
+                    Stop
+                  </>
+                ) : (
+                  <>
+                    <Volume2 aria-hidden="true" size={11.5} />
+                    Listen
+                  </>
+                )}
+              </button>
+            )}
             <button
               aria-label={copied ? 'Copied response' : 'Copy response'}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[#8a7c71] transition-colors hover:bg-black/5 hover:text-[#332a24]"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
               onClick={handleCopyMessage}
               type="button"
             >

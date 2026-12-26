@@ -53,6 +53,7 @@ export function mapServerMessages(serverMessages) {
     streaming: false,
     tools: [],
     ...(msg.confirmable ? { confirmable: true } : {}),
+    ...(msg.order_result?.order_id ? { orderResult: msg.order_result } : {}),
   }))
 }
 

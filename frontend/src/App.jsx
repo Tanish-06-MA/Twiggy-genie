@@ -8,7 +8,7 @@ import {
   CONVERSATION_KEY,
   TOKEN_KEY,
 } from './lib/session.js'
-import { userConversationKey } from './lib/conversations.js'
+import { ThemeContext, useThemeState } from './lib/theme.js'
 
 const EMPTY_FORM = {
   name: '',
@@ -19,7 +19,10 @@ const EMPTY_FORM = {
   allergens: [],
 }
 
+import { userConversationKey } from './lib/conversations.js'
+
 function App() {
+  const themeState = useThemeState()
   const [mode, setMode] = useState('login')
   const [form, setForm] = useState(EMPTY_FORM)
   const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_KEY))
@@ -35,13 +38,17 @@ function App() {
     const savedToken = sessionStorage.getItem(TOKEN_KEY)
     if (!savedToken) return
 
-    apiRequest('/api/auth/me', { token: savedToken })
+    let active = true
+    const controller = new AbortController()
+    apiRequest('/api/auth/me', { token: savedToken, signal: controller.signal })
       .then((authenticatedProfile) => {
+        if (!active) return
         sessionStorage.setItem(ACCOUNT_EMAIL_KEY, authenticatedProfile.email)
         setToken(savedToken)
         setProfile(authenticatedProfile)
       })
       .catch((requestError) => {
+        if (!active || requestError?.name === 'AbortError') return
         if (requestError instanceof ApiError && requestError.status === 401) {
           sessionStorage.removeItem(TOKEN_KEY)
           setToken(null)
@@ -50,7 +57,14 @@ function App() {
           setError(requestError.message)
         }
       })
-      .finally(() => setCheckingSession(false))
+      .finally(() => {
+        if (active) setCheckingSession(false)
+      })
+
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [])
 
   const updateField = useCallback((event) => {
@@ -151,30 +165,34 @@ function App() {
 
   if (!checkingSession && profile && token) {
     return (
-      <ChatScreen
-        key={profile.id}
-        onProfileUpdated={setProfile}
-        onSignOut={signOut}
-        profile={profile}
-        token={token}
-      />
+      <ThemeContext.Provider value={themeState}>
+        <ChatScreen
+          key={profile.id}
+          onProfileUpdated={setProfile}
+          onSignOut={signOut}
+          profile={profile}
+          token={token}
+        />
+      </ThemeContext.Provider>
     )
   }
 
   return (
-    <AuthScreen
-      busy={busy}
-      checkingSession={checkingSession}
-      error={error}
-      form={form}
-      mode={mode}
-      notice={notice}
-      onChangeMode={changeMode}
-      onSelectDiet={selectDiet}
-      onSubmit={handleSubmit}
-      onToggleAllergen={toggleAllergen}
-      onUpdateField={updateField}
-    />
+    <ThemeContext.Provider value={themeState}>
+      <AuthScreen
+        busy={busy}
+        checkingSession={checkingSession}
+        error={error}
+        form={form}
+        mode={mode}
+        notice={notice}
+        onChangeMode={changeMode}
+        onSelectDiet={selectDiet}
+        onSubmit={handleSubmit}
+        onToggleAllergen={toggleAllergen}
+        onUpdateField={updateField}
+      />
+    </ThemeContext.Provider>
   )
 }
 

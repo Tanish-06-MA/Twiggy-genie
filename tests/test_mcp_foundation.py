@@ -195,6 +195,10 @@ def test_mcp_requires_active_user_bearer_token_and_keeps_existing_routes(monkeyp
             "update_cart_item", "replace_cart_item", "remove_cart_item", "clear_cart",
             "list_order_history", "get_usual_order", "confirm_high_value_order",
             "place_order", "track_order", "cancel_order",
+            "group_order",
+            "create_group_order", "join_group_order", "get_group_order", "add_group_item",
+            "lock_group_order", "preview_group_order", "confirm_high_value_group_order",
+            "place_group_order",
         }
         assert by_name["remove_cart_item"]["inputSchema"]["properties"].keys() == {"dish_id"}
         assert by_name["remove_cart_item"]["inputSchema"].get("required") == ["dish_id"]

@@ -3,8 +3,10 @@ import {
   LockKeyhole,
   ShieldCheck,
   ShoppingBag,
-  Sparkles,
+  Users,
 } from 'lucide-react'
+import BrandMark from './BrandMark.jsx'
+import ThemeToggle from './ThemeToggle.jsx'
 
 const DIET_OPTIONS = [
   { label: 'Veg', value: 'veg' },
@@ -24,7 +26,12 @@ const HIGHLIGHTS = [
   {
     icon: ShoppingBag,
     title: 'Live synchronized cart',
-    body: 'Refine quantities or swap dishes conversationally and watch your cart update.',
+    body: 'Refine quantities or swap dishes by chat or voice and watch totals update live.',
+  },
+  {
+    icon: Users,
+    title: 'Shared group ordering',
+    body: 'Invite friends with a code, attribute every dish, and lock before checkout.',
   },
   {
     icon: LockKeyhole,
@@ -36,7 +43,7 @@ const HIGHLIGHTS = [
 function FormField({ label, htmlFor, children }) {
   return (
     <div className="space-y-1.5">
-      <label className="block text-xs font-medium text-[#5c5048]" htmlFor={htmlFor}>
+      <label className="block text-xs font-medium text-[var(--text-secondary)]" htmlFor={htmlFor}>
         {label}
       </label>
       {children}
@@ -47,25 +54,22 @@ function FormField({ label, htmlFor, children }) {
 function TextInput({ className = '', ...props }) {
   return (
     <input
-      className={`h-11 w-full rounded-xl border border-[#e3d9cf] bg-white/90 px-3.5 text-sm text-[#211b17] shadow-[inset_0_1px_2px_rgba(33,27,23,0.03)] outline-none transition-all placeholder:text-[#9c8f85] focus:border-[#d9521e] focus:bg-white focus:ring-4 focus:ring-[#d9521e]/12 ${className}`}
+      className={`glass-input h-11 w-full rounded-xl px-3.5 text-sm shadow-[inset_0_1px_2px_rgba(2,10,28,0.08)] ${className}`}
       {...props}
     />
   )
 }
 
 function ChoiceChip({ selected, variant = 'diet', children, ...props }) {
-  const selectedClass =
-    variant === 'allergen'
-      ? 'border-[#d34053] bg-[#fff1f3] text-[#a52235] shadow-[0_1px_3px_rgba(211,64,83,0.12)]'
-      : 'border-[#1f724d] bg-[#ecf7f1] text-[#185b3d] shadow-[0_1px_3px_rgba(31,114,77,0.12)]'
+  const selectedClass = variant === 'allergen' ? 'tone-danger' : 'tone-success'
 
   return (
     <button
       aria-pressed={selected}
-      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c04314] ${
+      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-start)] ${
         selected
           ? selectedClass
-          : 'border-[#e4dbd2] bg-white/85 text-[#493f37] hover:border-[#d4c8bc] hover:bg-white'
+          : 'border-[var(--border-subtle)] bg-[var(--surface-input)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
       }`}
       type="button"
       {...props}
@@ -90,68 +94,83 @@ function AuthScreen({
   onSubmit,
 }) {
   return (
-    <div className="atelier-bg flex min-h-screen items-center justify-center px-4 py-8 sm:px-6 lg:px-10">
-      <div className="grid w-full max-w-[1040px] items-center gap-10 lg:grid-cols-[1.08fr_0.92fr] lg:gap-14">
-        {/* Editorial brand column (desktop) */}
-        <section className="hidden space-y-8 lg:block">
-          <div className="inline-flex items-center gap-2.5 rounded-full border border-white/80 bg-white/65 px-3.5 py-1.5 text-xs font-semibold text-[#9d350f] shadow-[0_2px_12px_rgba(48,32,18,0.05)] backdrop-blur-md">
-            <Sparkles aria-hidden="true" className="text-[#d9521e]" size={14} />
-            AI Restaurant Concierge
+    <div className="atelier-bg relative flex min-h-screen items-center justify-center px-4 py-8 sm:px-6 lg:px-10">
+      <div className="fixed right-4 top-4 z-20 sm:right-6 sm:top-6">
+        <ThemeToggle showLabel />
+      </div>
+
+      <div className="grid w-full max-w-[1060px] items-center gap-10 lg:grid-cols-[1.08fr_0.92fr] lg:gap-14">
+        {/* Brand column (desktop) */}
+        <section className="hidden space-y-7 lg:block">
+          <div className="space-y-4">
+            <BrandMark sizeClass="h-12" variant="logo" />
+            <div className="tone-accent inline-flex items-center gap-2 rounded-full px-3.5 py-1 text-xs font-semibold">
+              AI Food Concierge · Live MCP Ordering
+            </div>
           </div>
 
           <div className="space-y-4">
-            <h1 className="font-serif text-[58px] leading-[1.03] tracking-[-0.02em] text-[#211b17]">
-              Dinner, curated with <span className="italic text-[#c04314]">quiet precision.</span>
+            <h1 className="text-[46px] font-extrabold leading-[1.08] tracking-[-0.03em] text-[var(--text-primary)]">
+              Your cravings,{' '}
+              <span className="bg-gradient-to-r from-[#38bdf8] via-[#3b82f6] to-[#818cf8] bg-clip-text text-transparent">
+                handled intelligently.
+              </span>
             </h1>
-            <p className="max-w-md text-[15px] leading-7 text-[#5c5048]">
-              Tell Twiggy Genie what you’re craving in plain language. Discover matching restaurants, inspect menus, customize your cart, and confirm every order safely.
+            <p className="max-w-md text-[15px] leading-7 text-[var(--text-secondary)]">
+              Chat or speak in English, Hindi, or Hinglish. Discover restaurants, verify diet &amp; allergens automatically, order in groups, and track every step live.
             </p>
           </div>
 
-          <div className="grid gap-3">
+          <div className="grid grid-cols-2 gap-3">
             {HIGHLIGHTS.map(({ icon: Icon, title, body }) => (
-              <div
-                className="glass-surface flex items-start gap-3.5 rounded-2xl p-4"
-                key={title}
-              >
-                <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-[#fff2ea] to-[#fce1d0] text-[#c04314]">
+              <div className="glass-card rounded-2xl p-4" key={title}>
+                <div className="tone-accent mb-2.5 grid h-9 w-9 place-items-center rounded-xl">
                   <Icon aria-hidden="true" size={17} strokeWidth={2.1} />
                 </div>
-                <div>
-                  <h2 className="text-sm font-semibold text-[#211b17]">{title}</h2>
-                  <p className="mt-0.5 text-xs leading-5 text-[#66594f]">{body}</p>
-                </div>
+                <h2 className="text-[13px] font-bold text-[var(--text-primary)]">{title}</h2>
+                <p className="mt-1 text-[11.5px] leading-[1.5] text-[var(--text-muted)]">{body}</p>
               </div>
             ))}
           </div>
         </section>
 
         {/* Glass authentication card */}
-        <section className="glass-surface animate-fade-up mx-auto w-full max-w-[448px] rounded-[28px] p-6 shadow-[0_24px_60px_rgba(48,32,18,0.1)] sm:p-8">
-          <div className="flex items-center gap-3">
-            <div className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-gradient-to-br from-[#e56831] to-[#b93d12] text-white shadow-[0_8px_18px_rgba(191,66,20,0.28)]">
-              <Sparkles aria-hidden="true" size={19} strokeWidth={2.1} />
-            </div>
+        <section className="glass-surface-strong animate-fade-up mx-auto w-full max-w-[448px] rounded-[30px] p-6 sm:p-8">
+          <div className="flex flex-col items-start gap-2 lg:hidden">
+            <BrandMark sizeClass="h-10" variant="logo" />
+          </div>
+          <div className="mt-2 flex items-center gap-3 lg:mt-0">
+            <BrandMark sizeClass="h-11 w-11" variant="icon" />
             <div>
-              <h1 className="text-xl font-bold tracking-[-0.02em] text-[#211b17]">Twiggy Genie</h1>
-              <p className="text-xs text-[#6f6258]">Your personal food ordering assistant</p>
+              <h2 className="text-lg font-bold tracking-[-0.02em] text-[var(--text-primary)]">
+                {checkingSession
+                  ? 'Welcome back'
+                  : mode === 'signup'
+                    ? 'Create your account'
+                    : 'Sign in to continue'}
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                Your personal AI food ordering assistant
+              </p>
             </div>
           </div>
 
           {checkingSession ? (
             <div aria-live="polite" className="py-12 text-center">
-              <div className="inline-flex items-center gap-1.5">
-                <span className="genie-dot h-2 w-2 rounded-full bg-[#d9521e]" />
-                <span className="genie-dot h-2 w-2 rounded-full bg-[#d9521e]" />
-                <span className="genie-dot h-2 w-2 rounded-full bg-[#d9521e]" />
+              <div className="inline-flex items-center gap-2">
+                <span className="genie-dot h-2.5 w-2.5 rounded-full bg-[var(--accent-cyan)]" />
+                <span className="genie-dot h-2.5 w-2.5 rounded-full bg-[var(--accent-start)]" />
+                <span className="genie-dot h-2.5 w-2.5 rounded-full bg-[var(--accent-indigo)]" />
               </div>
-              <p className="mt-3 text-sm text-[#63564d]">Checking your session…</p>
+              <p className="mt-4 text-sm font-medium text-[var(--text-secondary)]">
+                Checking your session…
+              </p>
             </div>
           ) : (
             <>
               <div
                 aria-label="Account action"
-                className="mt-6 grid grid-cols-2 gap-1 rounded-2xl border border-[#e7ddd3] bg-[#f4eee7]/80 p-1"
+                className="mt-6 grid grid-cols-2 gap-1 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-1"
                 role="group"
               >
                 {[
@@ -162,10 +181,10 @@ function AuthScreen({
                   return (
                     <button
                       aria-pressed={active}
-                      className={`rounded-xl px-3 py-2 text-xs font-semibold transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c04314] ${
+                      className={`rounded-xl px-3 py-2 text-xs font-semibold transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-start)] ${
                         active
-                          ? 'bg-white text-[#211b17] shadow-[0_2px_8px_rgba(48,32,18,0.08)]'
-                          : 'text-[#6c5f55] hover:text-[#211b17]'
+                          ? 'bg-[var(--surface-card-hover)] text-[var(--text-primary)] shadow-[0_2px_10px_rgba(37,99,235,0.16)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                       }`}
                       key={tab.id}
                       onClick={() => onChangeMode(tab.id)}
@@ -179,7 +198,7 @@ function AuthScreen({
 
               {notice && (
                 <p
-                  className="mt-4 rounded-xl border border-[#f0d8b4] bg-[#fff8ed] px-3.5 py-2.5 text-xs leading-5 text-[#7c5216]"
+                  className="tone-warning mt-4 rounded-xl px-3.5 py-2.5 text-xs leading-5"
                   role="status"
                 >
                   {notice}
@@ -187,7 +206,7 @@ function AuthScreen({
               )}
               {error && (
                 <p
-                  className="mt-4 rounded-xl border border-[#f2cec6] bg-[#fff3f0] px-3.5 py-2.5 text-xs leading-5 text-[#a12f19]"
+                  className="tone-danger mt-4 rounded-xl px-3.5 py-2.5 text-xs leading-5"
                   role="alert"
                 >
                   {error}
@@ -254,7 +273,9 @@ function AuthScreen({
                     </FormField>
 
                     <fieldset className="space-y-2">
-                      <legend className="text-xs font-medium text-[#5c5048]">Diet preference</legend>
+                      <legend className="text-xs font-medium text-[var(--text-secondary)]">
+                        Diet preference
+                      </legend>
                       <div className="flex flex-wrap gap-2">
                         {DIET_OPTIONS.map((diet) => (
                           <ChoiceChip
@@ -267,13 +288,15 @@ function AuthScreen({
                         ))}
                       </div>
                       {!form.diet && (
-                        <p className="text-[11.5px] text-[#9b3420]">Select a diet preference to continue.</p>
+                        <p className="text-[11.5px] text-[var(--danger-text)]">
+                          Select a diet preference to continue.
+                        </p>
                       )}
                     </fieldset>
 
                     <fieldset className="space-y-2">
-                      <legend className="text-xs font-medium text-[#5c5048]">
-                        Allergens <span className="font-normal text-[#8e8075]">(optional)</span>
+                      <legend className="text-xs font-medium text-[var(--text-secondary)]">
+                        Allergens <span className="font-normal text-[var(--text-muted)]">(optional)</span>
                       </legend>
                       <div className="flex flex-wrap gap-2">
                         {ALLERGEN_OPTIONS.map((allergen) => (
@@ -289,14 +312,14 @@ function AuthScreen({
                       </div>
                     </fieldset>
 
-                    <p className="rounded-xl bg-[#f5efe8]/80 px-3 py-2 text-[11.5px] leading-5 text-[#6d6056]">
-                      Budget and delivery address aren’t supported by account setup yet.
+                    <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 py-2 text-[11.5px] leading-5 text-[var(--text-muted)]">
+                      You can customize your default budget anytime in Account preferences after signing in.
                     </p>
                   </>
                 )}
 
                 <button
-                  className="saffron-btn w-full rounded-xl px-4 py-3 text-sm font-semibold text-white disabled:opacity-60"
+                  className="saffron-btn w-full rounded-xl px-4 py-3 text-sm font-semibold disabled:opacity-55"
                   disabled={busy || (mode === 'signup' && !form.diet)}
                   type="submit"
                 >

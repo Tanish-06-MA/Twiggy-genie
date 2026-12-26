@@ -110,7 +110,7 @@ def register_order_tools(server) -> None:
 
     @server.tool(
         name="list_order_history",
-        description="List the authenticated user's recent orders newest-first with pagination.",
+        description="List recent orders newest-first.",
         structured_output=True,
     )
     def list_order_history(
@@ -137,7 +137,7 @@ def register_order_tools(server) -> None:
 
     @server.tool(
         name="get_usual_order",
-        description="Find the authenticated user's most frequent/recent order and revalidate live availability, prices, diet, allergens, and budget.",
+        description="Find most frequent/recent order, revalidated live.",
         structured_output=True,
     )
     def get_usual_order() -> UsualOrderResponse:
@@ -156,7 +156,7 @@ def register_order_tools(server) -> None:
 
     @server.tool(
         name="track_order",
-        description="Track an order owned by the authenticated user using the current order status simulator.",
+        description="Track an order's live simulated status.",
         structured_output=True,
     )
     def track_order(

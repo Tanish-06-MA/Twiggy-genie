@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -145,7 +145,7 @@ def test_payload_budget_keeps_system_and_latest_complete_turn():
 
 
 def test_openrouter_payload_budget_counts_sdk_messages_and_tool_schemas_and_trims_full_turns():
-    model = ChatOpenAI(model="openrouter/free", api_key="test", base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
+    model = ChatOpenAI(model="openrouter/free", api_key=SecretStr("test"), base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
     tool_names = [
         "search_restaurants", "get_menu", "add_to_cart", "preview_order",
         "view_cart", "update_cart_item", "replace_cart_item", "track_order", "cancel_order",
@@ -193,7 +193,7 @@ def test_openrouter_payload_budget_counts_sdk_messages_and_tool_schemas_and_trim
 
 
 def test_oversized_tool_schema_is_rejected_before_model_request():
-    model = ChatOpenAI(model="openrouter/free", api_key="test", base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
+    model = ChatOpenAI(model="openrouter/free", api_key=SecretStr("test"), base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
     bound = model.bind_tools([{
         "name": "oversized_tool",
         "description": "x" * MAX_AGENT_REQUEST_BYTES,
@@ -209,7 +209,7 @@ def test_oversized_tool_schema_is_rejected_before_model_request():
 
 
 def test_oversized_system_prompt_is_rejected_before_model_request():
-    model = ChatOpenAI(model="openrouter/free", api_key="test", base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
+    model = ChatOpenAI(model="openrouter/free", api_key=SecretStr("test"), base_url=agent_graph.OPENROUTER_BASE_URL, streaming=True)
     bound = model.bind_tools([])
     messages = [
         SystemMessage(content="x" * MAX_AGENT_REQUEST_BYTES),
@@ -500,6 +500,7 @@ def test_stream_disconnect_marks_claimed_turn_failed(agent_api):
     persistence = AgentConversationPersistenceService(sessions)
     with sessions() as db:
         user = db.get(User, 101)
+    assert user is not None
     payload = AgentChatRequest(message="Disconnect", request_id=uuid4())
 
     async def disconnected(_event):
@@ -577,6 +578,7 @@ def test_yes_after_preview_places_once_through_backend_confirmation_service(agen
     client, user_token, _, sessions = agent_api
     with sessions() as db:
         user = db.get(User, 101)
+        assert user is not None
         add_item(db, user, "D101", 1)
         real_preview = create_order_preview(db, user)
     receipt = PreviewReceipt(
@@ -590,7 +592,9 @@ def test_yes_after_preview_places_once_through_backend_confirmation_service(agen
     async def real_backend_place(forwarded_token, confirmation_id):
         assert forwarded_token == user_token
         with sessions() as db:
-            result = place_order(db, db.get(User, 101), confirmation_id)
+            user = db.get(User, 101)
+            assert user is not None
+            result = place_order(db, user, confirmation_id)
             placed.append(result)
             return result
 
@@ -681,13 +685,17 @@ def test_cross_thread_and_cross_user_yes_cannot_use_pending_confirmation(agent_a
 def test_cart_change_after_preview_invalidates_backend_confirmation(agent_api, monkeypatch):
     client, token, _, sessions = agent_api
     with sessions() as db:
-        add_item(db, db.get(User, 101), "D101", 1)
-        preview = create_order_preview(db, db.get(User, 101))
+        user = db.get(User, 101)
+        assert user is not None
+        add_item(db, user, "D101", 1)
+        preview = create_order_preview(db, user)
         confirmation_id = preview["confirmation_id"]
-        add_item(db, db.get(User, 101), "D101", 1)
+        add_item(db, user, "D101", 1)
     with sessions() as db:
+        user = db.get(User, 101)
+        assert user is not None
         with pytest.raises(Exception, match="invalidated"):
-            place_order(db, db.get(User, 101), confirmation_id)
+            place_order(db, user, confirmation_id)
 
 
 def test_place_order_is_not_in_llm_tool_allowlist():
@@ -749,6 +757,7 @@ def test_expected_mcp_business_error_is_given_to_llm_to_explain(monkeypatch):
         return await graph.ainvoke({"messages": [AIMessage(content="Add this dish")]})
 
     result = asyncio.run(exercise())
+    assert model.seen_error is not None
     assert "Cannot add items from a closed restaurant." in model.seen_error
     assert result["messages"][-1].content == "That restaurant is closed. I can find an open alternative."
 
@@ -1046,6 +1055,7 @@ def test_mcp_tools_forward_bearer_token_and_exclude_place_order(monkeypatch):
         assert [tool.name for tool in tools] == [
             "search_restaurants", "add_to_cart", "update_cart_item", "replace_cart_item", "preview_order"
         ]
+        assert isinstance(tools[0].args_schema, type)
         search_args = tools[0].args_schema.model_validate({})
         assert search_args.model_dump() == {"city": None, "open_now": False, "page": 1}
         result = await tools[1].ainvoke({"dish_id": "D001", "quantity": 2})
@@ -1234,6 +1244,8 @@ def test_agent_forces_explicit_search_and_grounds_response(monkeypatch, availabi
         async def ainvoke(self, messages):
             captured["model_calls"] += 1
             if self.tool_choice == "search_restaurants":
+                assert self.parent.search_tool is not None
+                assert isinstance(self.parent.search_tool.args_schema, type)
                 assert self.parent.search_tool.args_schema.model_json_schema()["properties"]["availability"]["enum"] == [
                     "any", "open", "closed"
                 ]
@@ -1452,7 +1464,7 @@ def test_openrouter_model_defaults_to_configured_free_model(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "unit-test-key")
     monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
     model = agent_graph._configured_model()
-    assert model.model_name == "nvidia/nemotron-3-ultra-550b-a55b:free"
+    assert model.model_name == "nvidia/nemotron-3.5-lightning:free"
 
 
 def test_openrouter_compatible_stream_parses_tool_calls_with_openrouter_free():
@@ -1501,7 +1513,7 @@ def test_openrouter_compatible_stream_parses_tool_calls_with_openrouter_free():
         try:
             model = ChatOpenAI(
                 model="openrouter/free",
-                api_key="unit-test-key",
+                api_key=SecretStr("unit-test-key"),
                 base_url=agent_graph.OPENROUTER_BASE_URL,
                 streaming=True,
                 stream_usage=False,
@@ -1645,6 +1657,7 @@ def test_successful_preview_order_short_circuits_without_second_llm_call_and_pre
     client, user_token, _, sessions = agent_api
     with sessions() as db:
         user = db.get(User, 101)
+        assert user is not None
         add_item(db, user, "D101", 1)
         real_preview = create_order_preview(db, user)
 
@@ -1744,7 +1757,9 @@ def test_successful_preview_order_short_circuits_without_second_llm_call_and_pre
 
     async def real_backend_place(forwarded_token, confirmation_id):
         with sessions() as db:
-            result = place_order(db, db.get(User, 101), confirmation_id)
+            user = db.get(User, 101)
+            assert user is not None
+            result = place_order(db, user, confirmation_id)
             placed.append(result)
             return result
 
@@ -1895,6 +1910,7 @@ def test_failed_preview_order_returns_to_assistant_to_explain_error(monkeypatch)
     assert calls == 2
     assert run.preview_receipt is None
     assert "Cart subtotal exceeds your budget." in seen_error["content"]
+    assert isinstance(run.messages[-1].content, str)
     assert "exceeds your budget" in run.messages[-1].content
 
 
@@ -2080,6 +2096,7 @@ def test_duplicate_discovery_tool_call_triggers_tool_free_wrap_up(monkeypatch):
             self.wrap_up_calls += 1
             seen_calls.append(("wrap_up", messages))
             assert isinstance(messages[0], SystemMessage)
+            assert isinstance(messages[0].content, str)
             assert "Tool budget for this turn is exhausted" in messages[0].content
             # Never inject a mid-conversation SystemMessage.
             assert all(not isinstance(m, SystemMessage) for m in messages[1:])
@@ -2255,6 +2272,7 @@ def test_wrap_up_blocks_hallucinated_tool_calls_and_flattens_tool_roles(monkeypa
     final = run.messages[-1]
     assert isinstance(final, AIMessage)
     assert not final.tool_calls
+    assert isinstance(final.content, str)
     assert final.content != agent_graph.RECURSION_LIMIT_FALLBACK_MESSAGE
     assert "Coastal Tiffin" in final.content
     assert "Veg Curry" in final.content
@@ -2313,6 +2331,7 @@ def test_wrap_up_empty_response_returns_deterministic_factual_summary(monkeypatc
         agent_graph.run_agent_turn([HumanMessage(content="a dessert under 150")], "test-token")
     )
     final = run.messages[-1]
+    assert isinstance(final.content, str)
     assert "Sweet Spot" in final.content
     assert "Fruit Salad" in final.content
     assert "₹120" in final.content
@@ -2519,7 +2538,9 @@ def test_confirm_high_value_order_is_not_in_llm_tool_allowlist():
 
 def _install_high_value_preview(monkeypatch, sessions, subtotal=Decimal("2001")):
     with sessions.begin() as db:
-        db.get(User, 101).budget = Decimal("5000")
+        user = db.get(User, 101)
+        assert user is not None
+        user.budget = Decimal("5000")
     receipt = PreviewReceipt(
         confirmation_id=str(uuid4()),
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
@@ -2756,7 +2777,7 @@ def _bind_live_mcp_agent_tools():
     ]
     model = ChatOpenAI(
         model="openrouter/free",
-        api_key="unit-test-key",
+        api_key=SecretStr("unit-test-key"),
         base_url=agent_graph.OPENROUTER_BASE_URL,
         streaming=True,
         max_retries=0,
@@ -2960,6 +2981,10 @@ def test_request_compaction_is_lossless_and_preserves_safety_critical_fields():
     )
 
     # Substantial byte savings while remaining 100% lossless.
+    assert isinstance(original_search_content, str)
+    assert isinstance(original_menu_content, str)
+    assert isinstance(compact_search.content, str)
+    assert isinstance(compact_menu.content, str)
     assert len(compact_search.content.encode("utf-8")) < len(original_search_content.encode("utf-8")) * 0.55
     assert len(compact_menu.content.encode("utf-8")) < len(original_menu_content.encode("utf-8")) * 0.50
 
@@ -3168,6 +3193,8 @@ def test_run_agent_turn_compacts_only_provider_request_not_returned_state(monkey
     # Returned LangGraph state / trace messages remain canonical dict-based JSON.
     state_search = next(m for m in run.messages if isinstance(m, ToolMessage) and m.name == "search_restaurants")
     state_menu = next(m for m in run.messages if isinstance(m, ToolMessage) and m.name == "get_menu")
+    assert isinstance(state_search.content, str)
+    assert isinstance(state_menu.content, str)
     assert "cols" not in json.loads(state_search.content)
     assert isinstance(json.loads(state_search.content)["results"][0], dict)
     assert "cols" not in json.loads(state_menu.content)

@@ -5,6 +5,7 @@ import {
   Plus,
   ShieldCheck,
   ShoppingBag,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react'
@@ -16,22 +17,24 @@ const CartItemRow = memo(function CartItemRow({ item, disabled, onQuantityChange
   return (
     <li className="group flex items-center gap-3 py-3.5 transition-colors">
       <div className="min-w-0 flex-1">
-        <p className="truncate text-[13.5px] font-medium text-[#241e19]">{item.name}</p>
-        <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#84766b]">
+        <p className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
+          {item.name}
+        </p>
+        <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
           {formatMoney(item.unit_price)} each
         </p>
       </div>
 
       <div
         aria-label={`${item.name} quantity`}
-        className="inline-flex shrink-0 items-center rounded-full border border-[#e5dbd1] bg-white/95 p-0.5 shadow-[0_1px_2px_rgba(33,27,23,0.03)]"
+        className="inline-flex shrink-0 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-input)] p-0.5 backdrop-blur-md"
       >
         <button
           aria-label={isSingle ? `Remove ${item.name}` : `Decrease ${item.name} quantity`}
           className={`grid h-7 w-7 place-items-center rounded-full transition-colors disabled:opacity-40 ${
             isSingle
-              ? 'text-[#9e4736] hover:bg-[#fff0ec]'
-              : 'text-[#5c5048] hover:bg-[#f4eee7]'
+              ? 'text-[var(--danger-text)] hover:bg-[var(--danger-bg)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
           }`}
           disabled={disabled}
           onClick={() => onQuantityChange(item, item.quantity - 1)}
@@ -43,12 +46,12 @@ const CartItemRow = memo(function CartItemRow({ item, disabled, onQuantityChange
             <Minus aria-hidden="true" size={12.5} />
           )}
         </button>
-        <span className="min-w-6 text-center font-mono text-xs font-semibold tabular-nums text-[#211b17]">
+        <span className="min-w-6 text-center font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)]">
           {item.quantity}
         </span>
         <button
           aria-label={`Increase ${item.name} quantity`}
-          className="grid h-7 w-7 place-items-center rounded-full text-[#5c5048] transition-colors hover:bg-[#f4eee7] disabled:opacity-40"
+          className="grid h-7 w-7 place-items-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           disabled={disabled}
           onClick={() => onQuantityChange(item, item.quantity + 1)}
           type="button"
@@ -57,7 +60,7 @@ const CartItemRow = memo(function CartItemRow({ item, disabled, onQuantityChange
         </button>
       </div>
 
-      <span className="w-[62px] shrink-0 text-right font-mono text-[13px] font-semibold tabular-nums text-[#211b17]">
+      <span className="w-[62px] shrink-0 text-right font-mono text-[13px] font-semibold tabular-nums text-[var(--text-primary)]">
         {formatMoney(item.line_total)}
       </span>
     </li>
@@ -92,22 +95,24 @@ const CartPanel = memo(function CartPanel({
   const content = (
     <div className="flex h-full flex-col">
       {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-[#ece2d8]/80 px-5 py-4">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-4">
         <div className="flex items-center gap-2.5">
-          <div className="grid h-8 w-8 place-items-center rounded-xl bg-gradient-to-br from-[#fff1e8] to-[#f9dccb] text-[#c04314]">
+          <div className="tone-accent grid h-8 w-8 place-items-center rounded-xl">
             <ShoppingBag aria-hidden="true" size={16} strokeWidth={2.2} />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h2 className="text-[15px] font-bold tracking-[-0.015em] text-[#211b17]">Your cart</h2>
+              <h2 className="text-[15px] font-bold tracking-[-0.015em] text-[var(--text-primary)]">
+                Your cart
+              </h2>
               {totalQuantity > 0 && (
-                <span className="rounded-full bg-[#e9f5ee] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#1f6a48]">
+                <span className="tone-info rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums">
                   {totalQuantity}
                 </span>
               )}
             </div>
             {cartLoading && cart?.cart_id && (
-              <p className="text-[10.5px] text-[#8a7c71]">Syncing…</p>
+              <p className="text-[10.5px] text-[var(--text-muted)]">Syncing…</p>
             )}
           </div>
         </div>
@@ -117,7 +122,7 @@ const CartPanel = memo(function CartPanel({
             confirmClear ? (
               <div className="flex items-center gap-1">
                 <button
-                  className="rounded-lg bg-[#b93319] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#9a2711] disabled:opacity-50"
+                  className="rounded-lg bg-red-600 px-2 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
                   disabled={clearing || cartLoading}
                   onClick={async () => {
                     await onClearCart()
@@ -128,7 +133,7 @@ const CartPanel = memo(function CartPanel({
                   {clearing ? '…' : 'Clear'}
                 </button>
                 <button
-                  className="rounded-lg px-2 py-1 text-[11px] font-medium text-[#6f6258] hover:bg-[#f3ece4]"
+                  className="rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
                   onClick={() => setConfirmClear(false)}
                   type="button"
                 >
@@ -138,7 +143,7 @@ const CartPanel = memo(function CartPanel({
             ) : (
               <button
                 aria-label="Clear cart"
-                className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-[#84766b] transition-colors hover:bg-[#fff0ec] hover:text-[#a1321b]"
+                className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger-text)]"
                 disabled={cartLoading || clearing}
                 onClick={() => setConfirmClear(true)}
                 type="button"
@@ -151,7 +156,7 @@ const CartPanel = memo(function CartPanel({
           {isDrawer && (
             <button
               aria-label="Close cart"
-              className="grid h-8 w-8 place-items-center rounded-full text-[#66594f] hover:bg-black/5 hover:text-[#211b17]"
+              className="grid h-8 w-8 place-items-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
               onClick={onCloseDrawer}
               type="button"
             >
@@ -165,38 +170,65 @@ const CartPanel = memo(function CartPanel({
       <div className="atelier-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4">
         {cartLoading && !cart?.cart_id ? (
           <div aria-live="polite" className="space-y-3 py-2">
-            <div className="h-4 w-1/2 animate-pulse rounded-lg bg-[#ece3da]" />
-            <div className="h-14 animate-pulse rounded-2xl bg-[#f3ede6]" />
-            <div className="h-14 animate-pulse rounded-2xl bg-[#f3ede6]" />
-            <div className="h-14 animate-pulse rounded-2xl bg-[#f3ede6]" />
+            <div className="skeleton-block h-4 w-1/2 animate-pulse rounded-lg" />
+            <div className="skeleton-block h-14 animate-pulse rounded-2xl" />
+            <div className="skeleton-block h-14 animate-pulse rounded-2xl" />
+            <div className="skeleton-block h-14 animate-pulse rounded-2xl" />
           </div>
         ) : items.length === 0 ? (
-          <div className="flex h-full min-h-[220px] flex-col items-center justify-center rounded-2xl border border-dashed border-[#dfd4c8] bg-white/45 px-5 py-10 text-center">
-            <div className="grid h-12 w-12 place-items-center rounded-2xl bg-[#f4ede5] text-[#9b8c7f]">
-              <ShoppingBag aria-hidden="true" size={22} strokeWidth={1.8} />
+          <div className="relative flex h-full min-h-[280px] flex-col items-center justify-center overflow-hidden px-4 py-12 text-center">
+            <div
+              aria-hidden="true"
+              className="empty-cart-halo pointer-events-none absolute h-52 w-52 rounded-full blur-2xl"
+            />
+            <div className="relative mb-5">
+              <div className="glass-surface grid h-20 w-20 place-items-center rounded-[26px]">
+                <div className="tone-accent grid h-12 w-12 place-items-center rounded-2xl shadow-[0_8px_22px_var(--accent-glow)]">
+                  <ShoppingBag aria-hidden="true" size={23} strokeWidth={1.85} />
+                </div>
+              </div>
+              <span
+                aria-hidden="true"
+                className="saffron-btn absolute -right-1.5 -top-1.5 grid h-6 w-6 place-items-center rounded-full border border-[var(--border-glass)]"
+              >
+                <Sparkles size={11} strokeWidth={2.4} />
+              </span>
             </div>
-            <p className="mt-3.5 text-sm font-semibold text-[#3c322b]">Your cart is empty</p>
-            <p className="mt-1 max-w-[220px] text-xs leading-5 text-[#7c6e63]">
-              Ask Genie to discover restaurants or add dishes — everything updates here live.
+            <p className="relative text-[15px] font-bold tracking-[-0.015em] text-[var(--text-primary)]">
+              Your cart is empty
             </p>
+            <p className="relative mt-1.5 max-w-[235px] text-[12.5px] leading-[1.55] text-[var(--text-muted)]">
+              Ask Genie to find dishes or swap items — your live cart and totals appear right here.
+            </p>
+            <div className="relative mt-5 flex flex-wrap items-center justify-center gap-1.5">
+              <span className="glass-pill rounded-full px-2.5 py-1 text-[10.5px] font-medium">
+                Live sync
+              </span>
+              <span className="glass-pill rounded-full px-2.5 py-1 text-[10.5px] font-medium">
+                Diet-safe
+              </span>
+              <span className="glass-pill rounded-full px-2.5 py-1 text-[10.5px] font-medium">
+                Budget check
+              </span>
+            </div>
           </div>
         ) : (
           <>
-            <div className="mb-2 flex items-center justify-between gap-2 rounded-2xl border border-[#ece3d9] bg-white/75 px-3.5 py-2.5">
+            <div className="glass-card mb-2 flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5">
               <div className="min-w-0">
-                <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#8f8175]">
+                <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--text-muted)]">
                   Ordering from
                 </p>
-                <h3 className="truncate text-sm font-bold text-[#211b17]">
+                <h3 className="truncate text-sm font-bold text-[var(--text-primary)]">
                   {cart.restaurant?.name ?? 'Restaurant'}
                 </h3>
               </div>
-              <span className="shrink-0 rounded-full bg-[#eff8f3] px-2.5 py-1 text-[10.5px] font-semibold text-[#1f6a48]">
+              <span className="tone-info shrink-0 rounded-full px-2.5 py-1 text-[10.5px] font-semibold">
                 {items.length} {items.length === 1 ? 'dish' : 'dishes'}
               </span>
             </div>
 
-            <ul className="divide-y divide-[#ede4db]">
+            <ul className="divide-y divide-[var(--border-subtle)]">
               {items.map((item) => (
                 <CartItemRow
                   disabled={cartLoading || clearing || disabledItemId === item.dish_id}
@@ -207,7 +239,7 @@ const CartPanel = memo(function CartPanel({
               ))}
             </ul>
 
-            <div className="mt-3 flex items-start gap-2 rounded-2xl border border-[#dceadf] bg-[#f1f9f4]/90 px-3 py-2.5 text-[11.5px] leading-[1.45] text-[#1e6847]">
+            <div className="tone-success mt-3 flex items-start gap-2 rounded-2xl px-3 py-2.5 text-[11.5px] leading-[1.45]">
               <ShieldCheck aria-hidden="true" className="mt-0.5 shrink-0" size={14} strokeWidth={2.2} />
               <span>Dietary and allergen guardrails apply automatically to your saved preferences.</span>
             </div>
@@ -216,7 +248,7 @@ const CartPanel = memo(function CartPanel({
 
         {error && (
           <p
-            className="mt-3 rounded-xl border border-[#f2cec6] bg-[#fff3f0] px-3 py-2 text-xs leading-5 text-[#a12f19]"
+            className="tone-danger mt-3 rounded-xl px-3 py-2 text-xs leading-5"
             role="alert"
           >
             {error}
@@ -225,18 +257,18 @@ const CartPanel = memo(function CartPanel({
       </div>
 
       {/* Footer totals & CTA */}
-      <div className="border-t border-[#ece2d8]/85 bg-white/70 px-5 py-4 backdrop-blur-md">
+      <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-header)] px-5 py-4 backdrop-blur-xl">
         {hasBudget && (
           <div className="mb-3.5">
             <div className="mb-1.5 flex items-center justify-between text-[11.5px]">
-              <span className="font-medium text-[#6f6258]">Budget usage</span>
+              <span className="font-medium text-[var(--text-secondary)]">Budget usage</span>
               <span
                 className={`font-mono font-medium tabular-nums ${
                   overBudget
-                    ? 'text-[#b43018]'
+                    ? 'text-[var(--danger-text)]'
                     : nearBudget
-                      ? 'text-[#9e6210]'
-                      : 'text-[#1f6a48]'
+                      ? 'text-[var(--warning-text)]'
+                      : 'text-[var(--success-text)]'
                 }`}
               >
                 {overBudget
@@ -244,14 +276,14 @@ const CartPanel = memo(function CartPanel({
                   : `${formatMoney(remaining)} left`}
               </span>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#ece3da]">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]">
               <div
                 className={`h-full rounded-full transition-all duration-300 ${
                   overBudget
-                    ? 'bg-[#c93d20]'
+                    ? 'bg-red-500'
                     : nearBudget
-                      ? 'bg-[#d48b1e]'
-                      : 'bg-gradient-to-r from-[#2c8a5f] to-[#1f724d]'
+                      ? 'bg-amber-400'
+                      : 'bg-gradient-to-r from-[var(--accent-cyan)] to-[var(--accent-start)]'
                 }`}
                 style={{ width: `${budgetPct}%` }}
               />
@@ -261,13 +293,13 @@ const CartPanel = memo(function CartPanel({
 
         <dl className="mb-4 space-y-1.5 text-sm">
           <div className="flex items-center justify-between">
-            <dt className="text-[#6d6056]">Subtotal</dt>
-            <dd className="font-mono text-base font-bold tabular-nums text-[#211b17]">
+            <dt className="text-[var(--text-secondary)]">Subtotal</dt>
+            <dd className="font-mono text-base font-bold tabular-nums text-[var(--text-primary)]">
               {formatMoney(cart?.subtotal ?? 0)}
             </dd>
           </div>
           {hasBudget && (
-            <div className="flex items-center justify-between text-xs text-[#84766b]">
+            <div className="flex items-center justify-between text-xs text-[var(--text-muted)]">
               <dt>Saved budget</dt>
               <dd className="font-mono tabular-nums">{formatMoney(cart.budget)}</dd>
             </div>
@@ -295,13 +327,13 @@ const CartPanel = memo(function CartPanel({
       <div
         aria-label="Your cart drawer"
         aria-modal="true"
-        className="fixed inset-0 z-40 flex justify-end bg-[#211811]/28 backdrop-blur-[2px] lg:hidden"
+        className="fixed inset-0 z-40 flex justify-end bg-[var(--surface-overlay)] backdrop-blur-[3px] lg:hidden"
         onClick={(event) => {
           if (event.target === event.currentTarget) onCloseDrawer?.()
         }}
         role="dialog"
       >
-        <aside className="animate-drawer-in h-full w-full max-w-[380px] border-l border-white/75 bg-[#fdfaf7]/94 shadow-[0_0_50px_rgba(33,24,17,0.18)] backdrop-blur-2xl">
+        <aside className="glass-surface-strong animate-drawer-in h-full w-full max-w-[380px] rounded-none border-y-0 border-r-0">
           {content}
         </aside>
       </div>
@@ -311,7 +343,7 @@ const CartPanel = memo(function CartPanel({
   return (
     <aside
       aria-label="Your cart"
-      className="hidden h-[calc(100vh-64px)] border-l border-[#e6dcd2]/80 bg-[#fffcfa]/68 backdrop-blur-xl lg:block"
+      className="glass-rail hidden h-[calc(100vh-64px)] lg:block"
     >
       {content}
     </aside>

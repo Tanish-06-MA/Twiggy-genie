@@ -8,15 +8,18 @@ from decimal import Decimal
 from typing import Iterable
 from uuid import UUID
 
-from langchain_core.messages import AIMessage, BaseMessage, message_to_dict, messages_from_dict
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage, message_to_dict, messages_from_dict
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from backend.app.models.agent_conversation import AgentConversation
 from backend.app.models.agent_message import AgentMessage
 from backend.app.models.agent_turn import AgentTurn, AgentTurnStatus
+from backend.app.models.order import Order
 from backend.app.models.order_confirmation import OrderConfirmation
 from backend.app.models.user import User
+from backend.app.schemas.tracking import OrderTrackingResponse
+from backend.app.services.order_tracking import advance_order_status, order_response
 
 
 class ConversationPersistenceError(RuntimeError):
@@ -86,6 +89,7 @@ class ConversationDisplayMessage:
     sequence: int
     turn_id: UUID
     confirmable: bool = False
+    order_result: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -197,6 +201,53 @@ def derive_conversation_title(
     if cutoff < DERIVED_TITLE_MAX_LENGTH // 2:
         cutoff = DERIVED_TITLE_MAX_LENGTH - 1
     return text[:cutoff].rstrip(" ,;:-") + "\u2026"
+
+
+def _extract_positive_order_id(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def extract_authoritative_order_id(
+    messages: Iterable[BaseMessage],
+) -> int | None:
+    """Extract an order_id strictly from backend-written AIMessage metadata or
+    structured track_order ToolMessage outputs — never from LLM prose."""
+    tracked_order_id: int | None = None
+    for message in messages:
+        if isinstance(message, AIMessage) and not message.tool_calls:
+            candidate = _extract_positive_order_id(
+                (message.additional_kwargs or {}).get("order_id")
+            )
+            if candidate is not None:
+                tracked_order_id = candidate
+        elif (
+            isinstance(message, ToolMessage)
+            and message.name == "track_order"
+            and message.status != "error"
+        ):
+            payload = message.content
+            parsed: dict | None = None
+            if isinstance(payload, dict):
+                parsed = payload
+            elif isinstance(payload, str):
+                try:
+                    raw = json.loads(payload)
+                    parsed = raw if isinstance(raw, dict) else None
+                except (TypeError, ValueError):
+                    parsed = None
+            if parsed is not None:
+                candidate = _extract_positive_order_id(parsed.get("order_id"))
+                if candidate is not None:
+                    tracked_order_id = candidate
+    return tracked_order_id
+
+
+def _serialize_order_for_ui(order: Order) -> dict:
+    return OrderTrackingResponse.model_validate(order_response(order)).model_dump(
+        mode="json"
+    )
 
 
 def _is_active_confirmation(confirmation: OrderConfirmation | None) -> bool:
@@ -423,8 +474,15 @@ class AgentConversationRepository:
             ).all()
         )
         visible_messages: list[ConversationDisplayMessage] = []
+        message_order_ids: list[int | None] = []
         if message_rows:
             decoded_messages = deserialize_langchain_messages(message_rows)
+            turn_tracked_order_id: dict[UUID, int] = {}
+            for stored, decoded in zip(message_rows, decoded_messages):
+                if stored.role == "tool" and isinstance(decoded, ToolMessage):
+                    tracked_id = extract_authoritative_order_id([decoded])
+                    if tracked_id is not None:
+                        turn_tracked_order_id[stored.turn_id] = tracked_id
             for stored, decoded in zip(message_rows, decoded_messages):
                 if stored.role == "user":
                     text = _extract_message_text(stored.payload).strip()
@@ -439,6 +497,7 @@ class AgentConversationRepository:
                                 turn_id=stored.turn_id,
                             )
                         )
+                        message_order_ids.append(None)
                 elif (
                     stored.role == "assistant"
                     and isinstance(decoded, AIMessage)
@@ -446,6 +505,9 @@ class AgentConversationRepository:
                 ):
                     text = _extract_message_text(stored.payload).strip()
                     if text:
+                        order_id = extract_authoritative_order_id([decoded])
+                        if order_id is None:
+                            order_id = turn_tracked_order_id.get(stored.turn_id)
                         visible_messages.append(
                             ConversationDisplayMessage(
                                 id=f"msg-{stored.id}",
@@ -456,6 +518,39 @@ class AgentConversationRepository:
                                 turn_id=stored.turn_id,
                             )
                         )
+                        message_order_ids.append(order_id)
+
+        candidate_order_ids = {oid for oid in message_order_ids if oid is not None}
+        live_orders_by_id: dict[int, dict] = {}
+        if candidate_order_ids:
+            orders = list(
+                self.db.scalars(
+                    select(Order)
+                    .where(Order.id.in_(candidate_order_ids), Order.user_id == user_id)
+                    .options(selectinload(Order.items))
+                ).all()
+            )
+            changed = False
+            for order in orders:
+                if advance_order_status(order):
+                    changed = True
+                live_orders_by_id[order.id] = _serialize_order_for_ui(order)
+            if changed:
+                self.db.flush()
+
+        for idx, order_id in enumerate(message_order_ids):
+            if order_id is not None and order_id in live_orders_by_id:
+                msg = visible_messages[idx]
+                visible_messages[idx] = ConversationDisplayMessage(
+                    id=msg.id,
+                    role=msg.role,
+                    text=msg.text,
+                    created_at=msg.created_at,
+                    sequence=msg.sequence,
+                    turn_id=msg.turn_id,
+                    confirmable=msg.confirmable,
+                    order_result=live_orders_by_id[order_id],
+                )
         if (
             summary.has_pending_confirmation
             and visible_messages
@@ -471,6 +566,7 @@ class AgentConversationRepository:
                 sequence=last.sequence,
                 turn_id=last.turn_id,
                 confirmable=True,
+                order_result=last.order_result,
             )
         return ConversationDetailRecord(
             summary=summary,
