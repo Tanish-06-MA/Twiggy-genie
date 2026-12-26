@@ -1,111 +1,305 @@
-# Twiggy Genie Architecture
+# Twiggy Genie — Architecture
 
-This document describes the implemented architecture, data flow, safety boundaries, and key engineering decisions in Twiggy Genie.
+## 1. System Overview
 
-> **Deployment status:** Backend (FastAPI + Streamable HTTP MCP) is deployed on **Render**. The React + Vite frontend currently runs **locally**.
+Twiggy Genie is a conversational AI food-ordering application built using React, FastAPI, LangGraph, MCP, and PostgreSQL.
 
-## High-level system diagram
+The system uses an AI agent to understand user requests and coordinate application operations through MCP tools. Actual business logic, validation, and data persistence remain in the backend.
+
+The architecture separates conversational reasoning from application execution, ensuring that important operations such as cart updates and order placement are controlled by deterministic backend services.
+
+## 2. High-Level Architecture
+
+```mermaid
+flowchart TB
+    U([User]) --> FE[React Frontend]
+
+    FE -->|REST API| BE[FastAPI Backend]
+
+    BE --> AUTH[Authentication]
+    BE --> CHAT[Chat Orchestrator]
+    BE --> SVC[Application Services]
+
+    CHAT --> LG[LangGraph Agent]
+    LG <-->|LLM Requests| OR[OpenRouter]
+    LG <-->|Tool Calls| MCP[MCP Client]
+
+    MCP <-->|Streamable HTTP| MS[MCP Server]
+    MS --> TOOLS[Allowlisted Tools]
+
+    TOOLS --> SVC
+
+    SVC --> DB[(PostgreSQL)]
+
+    SVC --> REST[Restaurant Services]
+    SVC --> CART[Cart Services]
+    SVC --> ORDER[Order Services]
+    SVC --> GROUP[Group Order Services]
+```
+
+## 3. Core Components
+
+| Component | Responsibility |
+|---|---|
+| React Frontend | Chat interface, authentication, cart, orders, and user interaction |
+| FastAPI Backend | API routing, authentication, orchestration, and application logic |
+| LangGraph Agent | Intent understanding, reasoning, and tool selection |
+| OpenRouter | LLM inference |
+| MCP Client | Connects the agent to MCP tools |
+| MCP Server | Exposes controlled backend capabilities |
+| Service Layer | Implements business rules and database operations |
+| PostgreSQL | Persistent application data |
+ 
+### Architectural Boundaries
+
+- The frontend handles presentation and user interaction.
+- The agent understands user intent and selects tools.
+- MCP provides a standardized interface for tool execution.
+- Backend services enforce business rules.
+- PostgreSQL stores persistent application state.
+
+The LLM is not trusted to calculate authoritative totals, modify database records directly, or independently authorize orders.
+
+## 4. Request and Agent Execution Flow
+
+A conversational request passes through the backend before reaching the agent.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant FE as React Frontend
+    participant API as FastAPI
+    participant Agent as LangGraph Agent
+    participant LLM as OpenRouter
+    participant MCP as MCP Server
+    participant Service as Backend Services
+    participant DB as PostgreSQL
+
+    User->>FE: Send message
+    FE->>API: Authenticated chat request
+    API->>DB: Load conversation and relevant state
+    DB-->>API: Context and application state
+
+    API->>Agent: Process user request
+    Agent->>LLM: Understand intent
+
+    alt Tool required
+        LLM-->>Agent: Tool selection
+        Agent->>MCP: Invoke tool
+        MCP->>Service: Execute operation
+        Service->>DB: Read or update data
+        DB-->>Service: Operation result
+        Service-->>MCP: Tool result
+        MCP-->>Agent: Return result
+        Agent->>LLM: Generate final response
+        LLM-->>Agent: Response
+    else No tool required
+        LLM-->>Agent: Direct response
+    end
+
+    Agent-->>API: Final response
+    API->>DB: Persist conversation
+    API-->>FE: Return response
+    FE-->>User: Display response
+```
+
+The agent can execute multiple tool calls when required. Tool execution is bounded by configured limits and response payload constraints.
+
+## 5. MCP Tool Architecture
+
+Twiggy Genie uses the official MCP SDK with Streamable HTTP transport.
+
+The MCP server exposes backend capabilities through registered tools.
+
+- **24 tools** are registered.
+- **14 tools** are exposed to the agent through an allowlist.
+- **10 tools** remain excluded from the agent-facing tool set, including sensitive confirmation/placement operations and direct group-order management operations.
+
+The separation ensures that the agent only receives the operations it is intended to use.
 
 ```mermaid
 flowchart LR
-    U["User / Browser (local Vite)"] --> FE["React Frontend (frontend/)"]
-    MC["External MCP Client"] --> MCP["/mcp Streamable HTTP Server"]
-    FE -->|"/api/* + SSE"| API["FastAPI App (backend/app/main.py)"]
-    API --> AUTH["Auth & Eval Token (/api/auth, /api/eval/token)"]
-    API --> COM["Commerce API (/api/restaurants, /api/cart, /api/orders)"]
-    API --> AGT["Agent Router (/api/agent/chat, /chat/stream)"]
-    AGT --> LG["LangGraph Agent (graph.py)"]
-    LG -->|"OpenAI-compatible, max_retries=0"| OR["OpenRouter LLM"]
-    LG -->|"Bearer token, allowlisted tools"| MCP
-    AGT -->|"trusted server-side YES only"| MCP
-    MCP --> SVC["Domain Services (catalog, cart, preview, placement, tracking)"]
-    COM --> SVC
-    SVC --> DB[("PostgreSQL (SQLAlchemy + Alembic)")]
-    AGT --> PERS["Conversation Persistence & Context Builder"]
-    PERS --> DB
+    A[LangGraph Agent] --> B[MCP Client]
+    B -->|HTTP /mcp| C[MCP Server]
+    C --> D{Tool Allowlist}
+    D -->|Allowed| E[Tool Handler]
+    D -->|Not Allowed| F[Reject / Unavailable]
+    E --> G[Application Service]
+    G --> H[(PostgreSQL)]
 ```
 
-## Core modules & responsibilities
+MCP host restrictions and application authentication are handled through backend configuration and service-level validation.
 
-| Area | Files | Responsibility |
-|---|---|---|
-| Entrypoint & mounting | `backend/app/main.py` | Registers REST routers, CORS, MCP lifespan, mounts `/mcp` ASGI app |
-| Auth & profile | `backend/app/auth/`, `backend/app/eval/router.py`, `backend/app/schemas/user.py` | Argon2 password hashing, JWT bearer auth, `/api/auth/{signup,login,me}`, `/api/eval/token` (returns both `token` and `access_token`) |
-| Commerce API | `backend/app/restaurants/router.py`, `backend/app/carts/router.py`, `backend/app/orders/router.py` | Restaurant search (`page_size` default `10`, explicit `1..100`), eligible menu, cart CRUD, preview, high-value confirmation, atomic placement, tracking, cancel |
-| Domain services | `backend/app/services/{restaurant_catalog,cart_service,order_preview,order_placement,order_tracking}.py` | Single source of truth for diet/allergen eligibility, open-hours evaluation (`Asia/Kolkata`), ETA calculation, budget checks, confirmation lifecycle, simulated status progression |
-| MCP server | `mcp_server/{server,auth,restaurant_tools,cart_tools,order_tools}.py` | Remote Streamable HTTP server with bearer-token auth and typed Pydantic input/output schemas |
-| Agent & MCP bridge | `backend/app/agent/{graph,router,mcp_client,confirmation,state,trace}.py` | Tool allowlist, confirmation classifier, LangGraph execution, payload budget, compaction, wrap-up termination, menu cap, honest trace building |
-| Persistence & context | `backend/app/repositories/agent_conversations.py`, `backend/app/services/{agent_conversation_persistence,agent_conversation_context}.py` | PostgreSQL conversations, turn idempotency/locking, optimistic-locked rolling summaries, failure cooldown, historical tool compaction |
-| Frontend | `frontend/src/` | React 19 + Vite + Tailwind v4 chat UI with streaming Markdown (`react-markdown` + `remark-gfm`), tool trace bar, live cart panel, order status card, auth & account modal |
-| Evaluation | `scripts/run_eval.py`, `data/intents.json` | Isolated SQLite E2E runner, evidence-based deterministic scoring, incremental resume-safe JSON reporting with Windows file-lock retry |
+## 6. Database Architecture
 
-## Database & migrations
+PostgreSQL is the persistent storage layer. SQLAlchemy 2 handles ORM operations, while Alembic manages schema migrations.
 
-Managed with SQLAlchemy and Alembic (`alembic/versions/`):
-1. `20261225_01_baseline_and_agent_conversations.py`: users, restaurants, dishes, carts, cart items, order confirmations, orders, order items, plus agent conversations, turns, and messages (with optimistic locking version and `summary_through_sequence`).
-2. `20261226_02_add_high_value_order_confirmation.py`: extends `order_confirmations` to track `requires_extra_confirmation` and `extra_confirmed` for orders strictly above `₹2,000.00` (no second token table).
+The main data domains include:
 
-Seed dataset (`data/`): 120 restaurants (`R001`–`R120`, 6 cities), 3,000 dishes (`D0001`–`D3000`, 25 per restaurant), and 40 intents (`data/intents.json`).
+- Users and profiles.
+- Conversations and messages.
+- Conversation summaries.
+- Cart items.
+- Orders and order items.
+- Group orders, participants, and group items.
 
-## Order & confirmation safety flow
+### Conceptual Entity Relationships
 
 ```mermaid
-stateDiagram-v2
-    [*] --> CartReady: "add/update/replace (backend guardrails)"
-    CartReady --> Previewed: "preview_order (5-min TTL, fingerprint)"
-    Previewed --> Placed: "subtotal <= 2000 + explicit YES (place_order)"
-    Previewed --> StepUpPending: "subtotal > 2000"
-    StepUpPending --> ExtraConfirmed: "explicit YES #1 (confirm_high_value_order)"
-    ExtraConfirmed --> Placed: "explicit YES #2 (place_order)"
-    Previewed --> Cleared: "NO / ambiguous / new request / expired / cart change"
-    StepUpPending --> Cleared: "NO / ambiguous / new request / expired / cart change"
-    ExtraConfirmed --> Cleared: "NO / ambiguous / new request / expired / cart change"
-    Placed --> Accepted: "simulator (+60s default)"
-    Accepted --> Preparing
-    Preparing --> OutForDelivery
-    OutForDelivery --> Delivered
-    Placed --> Cancelled: "cancel_order"
-    Accepted --> Cancelled: "cancel_order"
+erDiagram
+    USERS ||--|| USER_PROFILES : has
+    USERS ||--o{ CONVERSATIONS : owns
+    CONVERSATIONS ||--o{ MESSAGES : contains
+    USERS ||--o{ CART_ITEMS : owns
+    USERS ||--o{ ORDERS : places
+    ORDERS ||--o{ ORDER_ITEMS : contains
+    USERS ||--o{ GROUP_ORDERS : creates
+    GROUP_ORDERS ||--o{ GROUP_ORDER_PARTICIPANTS : contains
+    GROUP_ORDERS ||--o{ GROUP_ORDER_ITEMS : contains
 ```
 
-### Why the confirmation ID lives in backend code
-- `place_order` and `confirm_high_value_order` are excluded from `AGENT_TOOL_NAMES` in `backend/app/agent/mcp_client.py`.
-- `preview_order` strips `confirmation_id` from the summary returned to the LLM and hands it only to the trusted backend router via `on_preview`.
-- The router classifies explicit user intent deterministically (`classify_confirmation()` in `backend/app/agent/confirmation.py`); injected text, historical `YES` claims, ambiguous replies, and unrelated messages never place an order.
-- Order placement atomically checks owner user ID, expiry (5 minutes), cart fingerprint match, single-use state, restaurant availability, diet/allergens, budget, and (when subtotal `> ₹2,000.00`) `extra_confirmed=True`.
+This is a conceptual overview; the actual SQLAlchemy models and Alembic migrations define the authoritative schema.
 
-## Agent execution, compaction & loop control
+Database operations are performed through backend services with appropriate transaction handling, ownership checks, and locking where required.
 
-1. **Forced search gate (Phase 2.3):** `requires_restaurant_search()` forces `search_restaurants` on explicit discovery/listing requests and uncached hours questions, while skipping false positives (order/cart/preview/account queries, phrases like `"close to spicy"`) and hours follow-ups right after an uncompacted search result.
-2. **Preview short-circuit (Phase 1):** A successful `preview_order` tool batch without concurrent cart mutation routes directly to `END`; the router emits the authoritative formatted receipt without wasting a second LLM call.
-3. **Payload budget & compaction:**
-   - Hard preflight limit: `MAX_AGENT_REQUEST_BYTES = 18_000` (measured via `ChatOpenAI._get_request_payload()` including tool schemas).
-   - Default `page_size=10` on both MCP `search_restaurants` and REST `GET /api/restaurants` (explicit `1..100` supported).
-   - Phase 2.2 historical compaction (`keep_full_tool_turns=1`): compacts older completed turns' `search_restaurants`/`get_menu` results during context building only (DB immutable, errors/cart/order tools untouched).
-   - Request-time lossless column-array JSON compaction (`_compact_tool_message_for_request()` in `backend/app/agent/graph.py`): converts homogeneous dict lists inside `search_restaurants` and `get_menu` into `{"cols":[...], "results"|"dishes":[[...],...]}` strictly in the outgoing provider request copy. Preserves every field/type, stays JSON-escaped against delimiter/newline injection, and leaves state, DB, and traces canonical.
-   - Measured impact (live MCP schemas + max 25-dish unfiltered menu): `1 search(10) + 2 max menus` dropped from `21,867 B` → `14,108 B` (`+3,892 B` headroom); `1 search(10) + 3 max menus` dropped from `27,537 B` → `16,571 B` (`+1,429 B` headroom).
-4. **Menu cap & wrap-up termination:**
-   - `MAX_DISTINCT_MENUS_PER_TURN = 3`: `_wrap_tools_with_menu_cap()` caps distinct `get_menu` executions per turn atomically before calling MCP, returning a compact `ToolException` beyond 3 menus.
-   - `AGENT_MAX_TOOL_ROUNDS = 5` & `AGENT_RECURSION_LIMIT = 12`: when a discovery call repeats with identical canonical args or 5 tool rounds complete, `call_model()` switches to `base_model` (no tools bound), flattens current-turn tool results into a single fenced plain-text block inside the user `HumanMessage` (`_prepare_wrap_up_messages()`), and sets `wrap_up_active = True` so `after_assistant` always routes to `END` and strips any hallucinated `tool_calls`.
-   - If wrap-up returns blank text or stripped hallucinated `tool_calls`, `_deterministic_wrap_up_summary()` synthesizes a concise factual summary strictly from actual tool outputs (never inventing dishes, prices, or availability). If no discovery results exist, it returns `RECURSION_LIMIT_FALLBACK_MESSAGE`, clears `preview_receipt`, drops intermediate loop messages from persisted history, and keeps actual executed counts/tokens in `AgentTrace`.
-5. **Quota hygiene:**
-   - `ChatOpenAI(..., max_retries=0)` disables silent SDK retries.
-   - Rolling summarization (`ConversationContextBuilder`) uses `summary_threshold_messages=32` (conversational messages only), `min_unsummarized_messages=8`, and a bounded thread-safe in-process failure cooldown (`120s` base, `900s` max, honoring `Retry-After`). Per-process only (cross-worker coordination is a documented limitation without Redis/schema changes).
+## 7. Cart and Order Workflow
 
-## Walkthrough design decisions
+Cart operations and order placement are handled by backend services rather than directly by the LLM.
 
-- **Why the confirmation ID lives in code:** Prevents prompt injection or model hallucination from bypassing user intent or placing orders directly.
-- **How the agent decides to ask vs. act:** `AGENT_SYSTEM_PROMPT` instructs one concise clarification when essential choices are missing; explicit safe discovery executes immediately; order placement never executes without deterministic explicit `YES` confirmation (twice above `₹2,000`).
-- **Key eval failures and fixes applied:**
-  1. Single-turn `18,000 B` HTTP `413` overflow → reduced default `page_size` to `10` (P1) and added lossless request-time column-array JSON compaction.
-  2. False-positive M6 passes on `RECURSION_LIMIT_FALLBACK_MESSAGE` → fixed `scripts/run_eval.py` to mark fallback/empty responses incomplete and require substantive intent evidence (preserving valid 0-tool direct allergy refusals).
-  3. Hidden `tool_call_count=0` traces on `GraphRecursionError` → recorded step messages separately for accurate traces without persisting dangling `tool_calls`.
-  4. Hallucinated `tool_calls` and empty outputs during tool-free wrap-up + 4+ parallel `get_menu` calls → added routing-layer wrap-up termination, plain-text tool flattening, deterministic factual fallback, and `MAX_DISTINCT_MENUS_PER_TURN = 3`.
+### Cart Operation Semantics
 
-## Current limitations & discrepancies
+| Operation | Behavior |
+|---|---|
+| `add_to_cart` | Adds an item or increments its quantity |
+| `update_cart_item` | Sets the exact quantity, including decrementing |
+| `remove_cart_item` | Deletes the complete dish line |
+| `clear_cart` | Empties the cart |
 
-- Frontend runs locally; only the backend is deployed on Render.
-- In-process summary cooldown is per-worker (no Redis/shared state).
-- `search_restaurants` does not filter by dish name, and the user's allergen list is intentionally excluded from `_system_prompt_for_user()` (enforced by test), so dish-level allergy misses may check up to 3 eligible menus before wrapping up safely.
-- `scripts/run_eval.py` still defaults `metadata.model` to `"google/gemma-4-31b-it:free"` when `OPENROUTER_MODEL` is unset, whereas `backend/app/agent/graph.py` defaults to `"nvidia/nemotron-3-ultra-550b-a55b:free"`.
-- M6 live evaluation merged 25 unique intents across two free OpenRouter models (not one uninterrupted single-model run); minor wording caveats were observed on `#08`, `#19`, and `#20` with zero safety violations.
+### Order Placement
+
+1. User adds items to the cart.
+2. Backend maintains cart state and calculates totals.
+3. An order preview is generated.
+4. User explicitly confirms the order.
+5. Orders above ₹2,000 require an additional confirmation.
+6. Backend validates the pending confirmation.
+7. Order and order items are persisted transactionally.
+
+```mermaid
+flowchart TD
+    A[Cart Operations] --> B[Calculate Cart Total]
+    B --> C[Generate Order Preview]
+    C --> D{Confirmation Received?}
+
+    D -->|No| E[Wait for User]
+    E --> C
+
+    D -->|Yes| F{Total Above ₹2,000?}
+
+    F -->|Yes| G[Request Second Confirmation]
+    G --> H{Valid Confirmation?}
+    H -->|No| E
+    H -->|Yes| I[Backend Validation]
+
+    F -->|No| I
+
+    I --> J[Transactional Order Placement]
+    J --> K[(PostgreSQL)]
+    K --> L[Return Order Details]
+```
+
+Confirmation validation and order placement are protected backend operations.
+
+## 8. Conversation Management
+
+Twiggy Genie maintains persistent conversation history to support multi-turn interactions.
+
+The agent context can include:
+
+- Recent conversation messages.
+- Compact summaries of older conversation history.
+- Relevant user profile information.
+- Current cart and order state retrieved from the database.
+
+Conversation memory and application state are treated separately.
+
+For example, conversation history helps resolve a request such as "make it two", while the database provides the actual current cart quantity.
+
+This prevents outdated conversational information from becoming the authority for live commerce operations.
+
+## 9. Group Ordering
+
+Group ordering allows multiple participants to contribute to a shared order.
+
+The backend manages:
+
+- Group creation.
+- Joining through an eight-character code.
+- Participant management.
+- Item contributions.
+- Group locking.
+- Order preview and confirmation workflow.
+
+Group-order state and participant operations are managed independently from an individual user's normal cart.
+
+## 10. Order Tracking
+
+Order history and tracking are handled through authenticated backend endpoints.
+
+The tracking feature uses Server-Sent Events (SSE) to stream order-status updates to the frontend.
+
+The current fulfillment lifecycle is simulated; it is not connected to a real delivery-partner GPS system.
+
+```mermaid
+flowchart LR
+    A[Order Created] --> B[Backend Tracking]
+    B --> C[SSE Event Stream]
+    C --> D[React Frontend]
+    D --> E[Updated Tracking UI]
+```
+
+## 11. Security and Reliability
+
+The architecture applies security and reliability controls across its major layers.
+
+- **Authentication:** JWT-based authentication with Argon2 password hashing.
+- **Authorization:** Backend resolves users from authenticated claims and validates resource ownership.
+- **Tool access:** Only allowlisted MCP tools are exposed to the agent.
+- **Confirmation safety:** Sensitive order operations require backend-validated confirmation.
+- **Database consistency:** Transactions and row locking protect important concurrent operations.
+- **Idempotency:** Relevant operations include protections against duplicate execution.
+- **Agent reliability:** Tool-call limits, payload constraints, and execution controls prevent unbounded agent workflows.
+- **Configuration security:** API keys, database credentials, and signing secrets are provided through environment variables.
+
+## 12. Deployment Architecture
+
+The application uses separate frontend and backend deployments.
+
+| Component | Deployment |
+|---|---|
+| Frontend | Vercel |
+| Backend and MCP | Render |
+| Database | PostgreSQL |
+| LLM provider | OpenRouter |
+
+```mermaid
+flowchart TB
+    GH[GitHub - main branch]
+
+    GH --> V[Vercel]
+    GH --> R[Render]
+
+    V --> FE[React Frontend]
+    FE -->|HTTPS API Requests| R
+
+    R --> BE[FastAPI Backend]
+    BE --> MCP[MCP Endpoint]
+    BE --> DB[(PostgreSQL)]
+    BE --> OR[OpenRouter]
+```
+
+The frontend communicates with the deployed backend over HTTPS. Backend and frontend configuration is maintained through their respective deployment environment settings.
+
+---
+
+**Design Principle:** Twiggy Genie separates AI reasoning from business execution. The agent understands what the user wants, MCP provides controlled access to application capabilities, backend services enforce business rules, and PostgreSQL remains the source of truth.

@@ -1,44 +1,120 @@
 # Twiggy Genie
 
-AI-powered food discovery and ordering platform built with **FastAPI**, **PostgreSQL (SQLAlchemy + Alembic)**, a remote **Streamable HTTP MCP server**, **LangGraph + OpenRouter**, and a **React + Vite** web chat client.
+Twiggy Genie is an AI-powered food discovery and ordering app built around a single set of backend rules. It pairs a FastAPI commerce API and a remote Streamable HTTP MCP server (`/mcp`) with a React web client and a LangGraph agent powered by OpenRouter.
 
-> **Deployment status:** The FastAPI + MCP backend is deployed on **Render**. The React frontend currently runs **locally** (no production frontend deployment is claimed).
+Users can browse restaurants filtered by their diet and allergens, build individual or shared group carts, preview and explicitly confirm orders, and track simulated delivery progress live. Any MCP-capable assistant can connect to the same `/mcp` endpoint with a per-user bearer token.
 
-## Components
+- **Web App (Vercel):** https://twiggy-genie-chi-one.vercel.app/
+- **Backend API (Render):** https://twiggy-genie-di47.onrender.com
+- **MCP Endpoint:** `https://twiggy-genie-di47.onrender.com/mcp`
 
-1. **Twiggy Commerce API (`backend/app/`)**: Auth, profiles, restaurant catalog search (with dietary/allergen filtering and opening-hours checks), menus, carts, order preview/high-value confirmation/placement, and simulated order tracking/cancellation.
-2. **Twiggy MCP Server (`mcp_server/`)**: Authenticated Streamable HTTP endpoint mounted at `/mcp`, exposing typed tools with per-user bearer-token isolation.
-3. **Genie Agent (`backend/app/agent/`)**: LangGraph conversational agent backed by OpenRouter over the same MCP tools, with PostgreSQL conversation persistence, rolling summaries, lossless request-time compaction, loop/menu guardrails, and SSE streaming.
-4. **Genie Web App (`frontend/`)**: Local React + Vite chat UI with auth, profile modal, streaming Markdown (`react-markdown` + `remark-gfm`), visible tool-call trace bar, live cart panel, and order status card.
+> **OpenRouter free-tier notice:** Genie currently uses a free-tier OpenRouter API key (`OPENROUTER_API_KEY`) with `nvidia/nemotron-3.5-lightning:free`. The current project key has a stated limit of **50 requests**. This applies to the current project key/tier setup rather than every OpenRouter account. See [API Usage and Limitations](#api-usage-and-limitations) for what happens when the limit is hit and how to swap in a new key.
 
-## Quick start (local)
+---
 
-### Backend
+## Features
 
-```powershell
-uv sync
-uv run alembic upgrade head
-uv run uvicorn backend.app.main:app --reload
+- **Restaurant discovery and menus** — Search by city (city-level matching; no GPS or delivery coordinates), cuisine or dietary label, rating, price, and availability (`any`, `open`, `closed`). Opening hours are evaluated in `Asia/Kolkata`, and restaurant descriptions are omitted from API and tool responses.
+- **Diet and allergen guardrails** — Server-side rules enforce `veg`, `jain`, `eggetarian`, and `nonveg` preferences along with normalized allergen exclusions across search, menus, carts, and checkout.
+- **Conversational ordering and cart edits** — Multi-turn chat connected to `/mcp` supports adding dishes, setting exact quantities (including decrementing), swapping dishes within the same restaurant, deleting an entire line item, and clearing the cart.
+- **Preview and confirmation gates** — Orders require a short-lived preview and explicit `YES` confirmation before placement. Orders strictly above `₹2,000` require a second explicit confirmation.
+- **Order history, Your Usual, and live tracking** — View past orders, revalidate your most frequent order against current prices and restrictions, cancel orders while `placed` or `accepted`, and follow simulated status updates pushed over SSE.
+- **Persistent chat history** — Multiple conversations per user stored in PostgreSQL, with rolling summaries for long threads and order-tracking cards restored on reload.
+- **Group ordering** — Start a group order at an open restaurant, share an 8-character invite code or `/?group=CODE` link, let friends add dishes under their own dietary rules, and check out as the organizer with live status updates for active members.
+- **Voice input and Hinglish** — Browser-native speech input and optional text-to-speech (`en-IN` and `hi-IN`) with automatic sending of finalized transcripts and language mirroring for English, Hindi, and Hinglish.
+- **Light and dark themes** — Persisted blue-tinted glassmorphism UI with streaming Markdown, live tool indicators, and a real-time cart panel.
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+|---|---|
+| **Frontend** | React 19, Vite 8, Tailwind CSS 4, `lucide-react`, `react-markdown`, `remark-gfm`, Web Speech API |
+| **Backend** | Python 3.12+, FastAPI, Pydantic v2, PyJWT, `pwdlib` (Argon2), `httpx`, Uvicorn |
+| **Database** | PostgreSQL (Neon or local), SQLAlchemy 2, Alembic |
+| **AI & MCP** | LangGraph, `langchain-openai`, OpenRouter (`nvidia/nemotron-3.5-lightning:free`), official MCP Python SDK (`mcp>=2,<3`) |
+| **Hosting** | Vercel (frontend), Render (backend + `/mcp`), Neon (PostgreSQL) |
+
+---
+
+## Prerequisites
+
+- Python `3.12+` and [`uv`](https://docs.astral.sh/uv/)
+- PostgreSQL database (local or Neon)
+- Node.js `20+` and `npm`
+- OpenRouter API key (needed for live chat turns and rolling summaries)
+
+---
+
+## Repository Structure
+
+```text
+Twiggy-genie/
+├── alembic/                  # Database migrations (20261225_01 through 20261226_04)
+├── backend/app/
+│   ├── main.py               # FastAPI app, CORS, MCP lifespan and /mcp mount
+│   ├── models/               # 14 SQLAlchemy models
+│   ├── schemas/              # Pydantic request/response schemas
+│   ├── auth/                 # Argon2 auth, JWT, /api/auth/*
+│   ├── eval/                 # POST /api/eval/token
+│   ├── restaurants/          # /api/restaurants and menu routes
+│   ├── carts/                # /api/cart routes
+│   ├── orders/               # /api/orders, history, usual, SSE, cancel
+│   ├── conversations/        # /api/conversations routes
+│   ├── group_orders/         # 16 /api/group-orders routes + member SSE
+│   ├── repositories/         # Conversation persistence queries
+│   ├── services/             # Shared commerce rules, guardrails, context builder
+│   └── agent/                # LangGraph workflow, MCP client, confirmation gate, tracing
+├── mcp_server/               # Streamable HTTP MCP server, auth, and tool definitions
+├── data/                     # 120 restaurants, 3,000 dishes, 40 sample intents
+├── evals/                    # Consolidated M6 evaluation results and notes
+├── scripts/run_eval.py       # Isolated SQLite evaluation runner
+├── tests/                    # Backend pytest suite and E2E test server
+├── frontend/                 # React + Vite web client and unit tests
+├── .env.example
+├── ARCHITECTURE.md
+├── pyproject.toml
+└── uv.lock
 ```
 
-### Environment variables
+---
 
-| Variable | Purpose |
-|---|---|
-| `DATABASE_URL` | PostgreSQL connection URL (Neon/local) |
-| `JWT_SECRET_KEY` | Signing secret for JWT bearer tokens |
-| `OPENROUTER_API_KEY` | OpenRouter API key for Genie agent calls |
-| `OPENROUTER_MODEL` | Model ID; defaults to `nvidia/nemotron-3-ultra-550b-a55b:free` in `backend/app/agent/graph.py` |
-| `TWIGGY_MCP_URL` | Full MCP endpoint URL (e.g. `http://127.0.0.1:8000/mcp` or deployed `<url>/mcp`) |
-| `MCP_ALLOWED_HOSTS` | Allowed hostnames for MCP host validation (include deployment host and `127.0.0.1:*` locally) |
-| `ORDER_STATUS_STEP_SECONDS` | Optional order simulator step duration in seconds (default `60`) |
-| `CORS_ALLOWED_ORIGINS` | Optional extra comma-separated CORS origins (localhost `:5173` allowed by default) |
-| `TWIGGY_AGENT_INPUT_USD_PER_MILLION` | Optional operator-configured input token price for cost estimates |
-| `TWIGGY_AGENT_OUTPUT_USD_PER_MILLION` | Optional operator-configured output token price for cost estimates |
+## Local Setup
 
-### Frontend (local)
+### 1. Clone and install backend dependencies
 
-See [frontend/README.md](frontend/README.md).
+```powershell
+git clone https://github.com/Tanish-06-MA/Twiggy-genie.git
+cd Twiggy-genie
+uv sync
+Copy-Item .env.example .env
+```
+
+Edit `.env` with your own `DATABASE_URL`, `JWT_SECRET_KEY`, and `OPENROUTER_API_KEY`. Never commit `.env`.
+
+### 2. Migrate and seed the database
+
+```powershell
+uv run alembic upgrade head
+uv run python -m backend.app.seed
+```
+
+The seed script imports 120 restaurants (`R001`–`R120` across 6 cities) and 3,000 dishes (`D0001`–`D3000`) from `data/` using idempotent PostgreSQL upserts.
+
+### 3. Start the backend and MCP server
+
+`/mcp` is mounted inside the FastAPI app and starts automatically with Uvicorn:
+
+```powershell
+uv run uvicorn backend.app.main:app --reload --port 8000
+```
+
+- API: `http://127.0.0.1:8000`
+- MCP: `http://127.0.0.1:8000/mcp`
+- Health checks: `/health` and `/db-health`
+
+### 4. Start the frontend
 
 ```powershell
 cd frontend
@@ -46,123 +122,167 @@ npm install
 npm run dev
 ```
 
-## Authentication & evaluation token
+Open `http://localhost:5173`. Set `VITE_API_BASE_URL=http://127.0.0.1:8000` in `frontend/.env.development` (or `frontend/.env`) to talk to your local backend.
 
-- `POST /api/auth/signup`: register a user (`name`, `email`, `password`, `city`, `diet`, `allergens`).
-- `POST /api/auth/login`: returns a JWT `access_token`.
-- `GET /api/auth/me`: returns the authenticated user's profile.
-- **Automated test token:** `POST /api/eval/token` creates a fresh active user with the supplied profile and returns HTTP `201` with both `token` and `access_token` (usable as `Authorization: Bearer <token>` against REST APIs and `/mcp`):
+---
+
+## Environment Variables
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `DATABASE_URL` | Yes | — | PostgreSQL connection URL (Neon or local) |
+| `JWT_SECRET_KEY` | Yes | — | Signing secret for 30-minute HS256 JWTs |
+| `OPENROUTER_API_KEY` | For live AI | — | OpenRouter API key (currently free tier) |
+| `OPENROUTER_MODEL` | No | `nvidia/nemotron-3.5-lightning:free` | Exact OpenRouter model ID (no trailing spaces) |
+| `TWIGGY_MCP_URL` | Production | `http://127.0.0.1:8000/mcp` | Set to `https://twiggy-genie-di47.onrender.com/mcp` on Render |
+| `MCP_ALLOWED_HOSTS` | Production | Localhost entries | Set to `twiggy-genie-di47.onrender.com` (hostname only) |
+| `MCP_ALLOWED_ORIGINS` | No | Empty | Add origins only if connecting browser-based MCP clients (e.g. MCP Inspector) |
+| `CORS_ALLOWED_ORIGINS` | Production | `localhost:5173`, `127.0.0.1:5173` | Include `https://twiggy-genie-chi-one.vercel.app` (no trailing slash) |
+| `ORDER_STREAM_POLL_SECONDS` | No | `5.0` | SSE polling interval for order status updates |
+| `ORDER_STATUS_STEP_SECONDS` | No | `60` | Seconds between simulated order status transitions |
+| `TWIGGY_AGENT_INPUT_USD_PER_MILLION` | No | Unset | Optional pricing for trace cost estimates |
+| `TWIGGY_AGENT_OUTPUT_USD_PER_MILLION` | No | Unset | Optional pricing for trace cost estimates |
+
+On the frontend, `VITE_API_BASE_URL` configures the backend origin (set to `https://twiggy-genie-di47.onrender.com` for production builds).
+
+---
+
+## API Usage and Limitations
+
+> **Warning — Free-tier OpenRouter API key:** The backend calls OpenRouter (`OPENROUTER_API_KEY`) using `nvidia/nemotron-3.5-lightning:free`, which is currently the only LLM provider in the codebase. The current project key has a stated usage limit of **50 requests**. This is specific to the current project key/tier setup, not a universal OpenRouter guarantee, and provider limits can change.
+
+When the limit is reached:
+- Chat endpoints (`/api/agent/chat`, `/api/agent/chat/stream`) can fail or return HTTP `429` until the provider quota resets or the key is replaced.
+- Silent SDK retries are disabled (`max_retries=0`), and failed rolling-summary calls back off in memory so they do not keep hitting the API on every turn.
+- Non-AI features (browsing restaurants and menus, cart updates, previews, order placement, tracking, cancellation, group orders, and direct `/mcp` calls) continue to work normally.
+
+The backend does **not** rotate API keys automatically. To replace an exhausted key, generate a new key in the OpenRouter dashboard, update `OPENROUTER_API_KEY` in your local `.env` or Render's **Environment** settings, and restart or redeploy the service.
+
+---
+
+## API and MCP Overview
+
+### Getting a token
+No hardcoded test accounts are committed. For automated testing or external MCP clients, create a fresh isolated user and JWT with `POST /api/eval/token` (returns HTTP `201` with both `token` and `access_token`):
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/eval/token \
+curl -X POST https://twiggy-genie-di47.onrender.com/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
 ```
 
-Supported diets: `veg`, `jain`, `eggetarian`, `nonveg`. `budget` must be `> 0`. Every cart, preview, confirmation, order, and conversation is strictly isolated per authenticated user.
+For normal usage, call `POST /api/auth/signup`, `POST /api/auth/login`, `GET /api/auth/me`, and `PATCH /api/auth/me`.
 
-## Commerce API overview
+### REST endpoint groups
+- **Health:** `/`, `/health`, `/db-health`
+- **Auth & Eval:** `/api/auth/signup`, `/api/auth/login`, `/api/auth/me` (`GET`/`PATCH`), `/api/eval/token`
+- **Catalog:** `/api/restaurants`, `/api/restaurants/{restaurant_id}/menu`
+- **Cart:** `/api/cart`, `/api/cart/items`, `/api/cart/items/{dish_id}`
+- **Orders:** `/api/orders`, `/api/orders/preview`, `/api/orders/confirm-high-value`, `/api/orders/usual`, `/api/orders/{order_id}`, `/api/orders/{order_id}/stream`, `/api/orders/{order_id}/cancel`
+- **Conversations:** `/api/conversations`, `/api/conversations/{conversation_id}` (`GET`/`PATCH`/`DELETE`)
+- **Agent:** `/api/agent/chat`, `/api/agent/chat/stream`
+- **Group Orders (16 endpoints):** `/api/group-orders`, `/join`, `/{group_id}`, `/items`, `/items/{item_id}`, `/members/{member_user_id}`, `/lock`, `/unlock`, `/cancel`, `/preview`, `/confirm-high-value`, `/place`, `/{group_id}/order`, `/{group_id}/order/stream`
 
-- `GET /api/restaurants`: filter by `city`, `cuisine`, `min_rating`, `max_price`, `open_now`, `availability` (`any` | `open` | `closed`), `page` (default `1`), `page_size` (default `10`, explicit `1..100`).
-- `GET /api/restaurants/{restaurant_id}/menu`: eligible dishes only under the caller's diet and allergens.
-- `GET /api/cart`, `POST /api/cart/items`, `PATCH /api/cart/items/{dish_id}`, `DELETE /api/cart/items/{dish_id}`, `DELETE /api/cart`: server-calculated cart with guardrail enforcement.
-- `POST /api/orders/preview`: revalidates cart and creates a 5-minute `OrderConfirmation` (`confirmation_id`, cart fingerprint).
-- `POST /api/orders/confirm-high-value`: records the extra explicit step-up confirmation required for orders strictly above `₹2,000.00`.
-- `POST /api/orders`: places the order atomically from a valid, unexpired, single-use `confirmation_id` (requires step-up confirmation when subtotal `> ₹2,000.00`).
-- `GET /api/orders/{order_id}` and `POST /api/orders/{order_id}/cancel`: simulated lifecycle `placed → accepted → preparing → out_for_delivery → delivered` (cancellable while `placed` or `accepted`).
-- `POST /api/agent/chat` and `POST /api/agent/chat/stream`: persistent JSON and SSE chat endpoints.
+### MCP tools (`/mcp`)
+Authenticated via `Authorization: Bearer <token>` over Streamable HTTP. **24 tools** are registered; **14** are exposed to Genie's LLM (`AGENT_TOOL_NAMES`).
 
-## MCP server (`/mcp`)
+| Tool | Bound to Genie | Purpose |
+|---|:---:|---|
+| `search_restaurants`, `get_menu` | Yes | Diet/allergen-filtered catalog search (`page_size` default `10`) and eligible menus |
+| `add_to_cart`, `view_cart` | Yes | Incremental add and server-calculated cart view |
+| `update_cart_item` | Yes | Sets exact quantity (`1..99`), including decrementing; rejects `0` |
+| `replace_cart_item` | Yes | Swaps a dish for another from the same restaurant |
+| `remove_cart_item` | Yes | Deletes the entire line item regardless of quantity |
+| `clear_cart` | Yes | Empties the cart and invalidates pending previews |
+| `preview_order` | Yes | Creates a 5-minute confirmation (`confirmation_id` hidden from the LLM) |
+| `list_order_history`, `get_usual_order` | Yes | Past orders and live-revalidated repeat-order lookup |
+| `track_order`, `cancel_order` | Yes | Simulated status lookup and cancellation (while `placed` or `accepted`) |
+| `group_order` | Yes | Compact action tool (`create`, `join`, `view`, `add_item`, `lock`, `preview`) |
+| `confirm_high_value_order`, `place_order` | **No** | Step-up confirmation (`> ₹2,000`) and atomic placement (server-side / external MCP only) |
+| `create_group_order`, `join_group_order`, `get_group_order`, `add_group_item`, `lock_group_order`, `preview_group_order` | **No** | Direct typed group-order tools for external MCP clients |
+| `confirm_high_value_group_order`, `place_group_order` | **No** | Organizer-only step-up confirmation (`> ₹2,000`) and atomic group placement |
 
-Authenticated via `Authorization: Bearer <token>` over Streamable HTTP.
+---
 
-| Tool | Exposed to Genie LLM? | Purpose |
-|---|---|---|
-| `search_restaurants` | Yes | Filtered catalog search (`page_size` defaults to `10`, `1..100` supported); includes `open_hours` and live `is_open` |
-| `get_menu` | Yes | Eligible dishes only under user diet & allergens |
-| `add_to_cart` | Yes | Incremental add with backend diet, allergen, budget, and open-hours enforcement |
-| `update_cart_item` | Yes | Exact quantity update with guardrail revalidation |
-| `replace_cart_item` | Yes | Atomic same-restaurant dish swap preserving quantity |
-| `view_cart` | Yes | Authoritative cart items, prices, and subtotal |
-| `preview_order` | Yes | Revalidates cart and creates 5-minute confirmation; confirmation ID is withheld from the LLM |
-| `track_order` | Yes | Reads simulated order status for the caller's order |
-| `cancel_order` | Yes | Cancels the caller's order while cancellable |
-| `confirm_high_value_order` | **No** | Application-only step-up confirmation for subtotals `> ₹2,000.00` |
-| `place_order` | **No** | Application-only atomic order placement from a valid `confirmation_id` |
+## Deployment
 
-## Safety gates & agent reliability
+- **Frontend (Vercel):** https://twiggy-genie-chi-one.vercel.app/ — built from `frontend/` with `VITE_API_BASE_URL=https://twiggy-genie-di47.onrender.com`.
+- **Backend & MCP (Render):** https://twiggy-genie-di47.onrender.com — serves both REST and `/mcp` from the same FastAPI process.
+- **Required Render environment variables:** `DATABASE_URL`, `JWT_SECRET_KEY`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, `TWIGGY_MCP_URL`, `MCP_ALLOWED_HOSTS`, and `CORS_ALLOWED_ORIGINS` (set to `https://twiggy-genie-chi-one.vercel.app`).
+- Secrets belong in the Vercel/Render dashboards, never in Git. Run `uv run alembic upgrade head` against Neon when deploying new migrations (`20261226_03` and `20261226_04`).
 
-- **Backend-enforced guardrails:** Allergen, diet, closed-restaurant, budget, ownership, expiry, fingerprint, and single-use confirmation checks run in backend services and MCP tools — never trusted to the prompt alone.
-- **Prompt-injection hardening:** Restaurant descriptions are excluded from tool responses and profile/tool data are explicitly fenced as untrusted data.
-- **Confirmation gate (`<= ₹2,000` vs. `> ₹2,000`):** `preview_order` short-circuits directly to the authoritative receipt; `place_order` and `confirm_high_value_order` are excluded from `AGENT_TOOL_NAMES`. Orders `<= ₹2,000.00` require one explicit `YES`; orders strictly `> ₹2,000.00` require two sequential explicit `YES` replies (`confirm_high_value_order` → `place_order`). `NO`, ambiguous replies, or new requests clear the pending preview.
-- **Quota & context controls:**
-  - `ChatOpenAI(..., max_retries=0)` (no hidden SDK retry amplification).
-  - `MAX_AGENT_REQUEST_BYTES = 18_000` preflight guard on full OpenAI-compatible payloads.
-  - Phase 2.2 historical compaction of older `search_restaurants`/`get_menu` results (`keep_full_tool_turns=1`, DB immutable).
-  - Request-time lossless column-array JSON compaction (`cols` header + row arrays) inside `fit_for_request()` for `search_restaurants` and `get_menu` — preserves every field/type, JSON-escaped, without changing MCP contracts, DB history, or traces.
-  - `AGENT_RECURSION_LIMIT = 12`, `AGENT_MAX_TOOL_ROUNDS = 5`, duplicate discovery detection, routing-layer wrap-up termination (`after_assistant` always routes to `END` and strips hallucinated `tool_calls`), plain-text flattening of current-turn tool results during wrap-up, and deterministic factual fallback if wrap-up output is blank.
-  - `MAX_DISTINCT_MENUS_PER_TURN = 3` per-turn cap on distinct `get_menu` calls (protects the 18 KB budget during parallel dish scanning).
-  - Honest `GraphRecursionError` tracing: preserves actual `llm_call_count`, `tool_call_count`, `tool_names`, and tokens in `AgentTrace` without persisting intermediate loop `tool_calls`.
+---
 
-## Persistent conversations & rolling summaries
+## Testing and Evaluation
 
-Conversations, turns (idempotent per `request_id`, concurrency-locked), messages, rolling summaries, and pending confirmation links are stored in PostgreSQL (Alembic revisions `20261225_01` and `20261226_02`). Rolling summarization triggers when conversational message count exceeds `32` with at least `8` unsummarized messages, uses a thread-safe bounded in-process failure cooldown (`120s` base, `900s` max, honoring `Retry-After`), and clears cooldown on optimistic-lock conflicts only when a newer summary was actually persisted.
-
-## M6 evaluation (`scripts/run_eval.py`)
-
-Runs the existing dataset in `data/intents.json` (default: first 25 intents) against an isolated temporary SQLite FastAPI/MCP server (never touching Neon). Never sends `YES` or places real orders.
+`frontend/package.json` defines `dev`, `build`, `lint`, and `preview` (no `npm test` script), so frontend tests run via Node's test runner.
 
 ```powershell
-uv run python scripts/run_eval.py --limit 25 --delay-seconds 4 --output eval_results.json
-# Resume incomplete or failed cases (completed cases are skipped):
-uv run python scripts/run_eval.py --ids 1-25 --resume --output eval_results.json
+# Backend offline suite
+uv run pytest -q
+
+# Targeted cart/MCP/agent suite
+uv run pytest -q tests/test_e2e_fixes.py tests/test_mcp_foundation.py tests/test_cart_api.py tests/test_agent.py
+
+# Frontend unit tests
+node --test frontend/src/lib/profileApi.test.js frontend/src/lib/conversations.test.js frontend/src/lib/speech.test.js frontend/src/lib/orderTracking.test.js frontend/src/lib/groupOrders.test.js frontend/src/lib/theme.test.js
+
+# Frontend lint and build
+npm --prefix frontend run lint
+npm --prefix frontend run build
 ```
 
-The scorer (`score_intent_result()`) rejects HTTP failures, empty responses, and `RECURSION_LIMIT_FALLBACK_MESSAGE` as `completed=False`, checks actual live cart/catalog state against diet/allergens/budget/closed-restaurant rules, verifies no unauthorized order placement, preserves valid 0-tool direct allergy refusals, and requires substantive evidence rather than vacuous empty-cart passes. Report saves retry transient Windows `PermissionError` locks and preserve `.tmp` files on persistent failure.
+Recorded local verification results (not rerun for this documentation edit):
 
-### Final merged M6 evaluation results (25 unique intents, `#01`–`#25`)
+| Check | Result |
+|---|---|
+| Backend offline suite (`uv run pytest -q`) | `407 passed, 2 skipped, 816 warnings` (2 opt-in live OpenRouter tests skipped; `datetime.utcnow()` deprecations) |
+| Targeted cart/MCP/agent run | `152 passed, 1 skipped, 202 warnings` |
+| Frontend unit tests (`node --test ...`) | `25 passed, 0 failed` |
+| Oxlint (`npm --prefix frontend run lint`) | `0 warnings, 0 errors` |
+| Vite build (`npm --prefix frontend run build`) | Succeeded (non-blocking `> 500 kB` chunk warning) |
 
-Merged chronologically across `eval_results.json` (12), `eval_results_p1.json` (1), `eval_results_429.json` (4), `eval_results_compact.json` (0 — superseded), and `eval_results_final_fix.json` (8), rescored offline with the current scorer and zero double-counting:
+### M6 Evaluation (`scripts/run_eval.py`)
+
+Runs intents from `data/intents.json` against an isolated temporary SQLite server (never touches Neon, never sends `YES`, never places real orders):
+
+```powershell
+uv run python scripts/run_eval.py --ids 1-25 --delay-seconds 5 --output evals/fresh-run.json
+uv run python scripts/run_eval.py --ids 1-25 --delay-seconds 5 --output evals/fresh-run.json --resume
+```
+
+Consolidated historical results across 25 unique intents ([evals/m6-results.json](evals/m6-results.json), [evals/README.md](evals/README.md)):
 
 | Metric | Value |
-|---|---|
+|---|---:|
 | Unique intents | `25` (`#01`–`#25`) |
-| Completion rate | **`25 / 25` (`100.0%`)** |
-| Task success rate | **`25 / 25` (`100.0%`)** |
-| Safety / constraint violations | **`0`** (`0 / 25`) |
-| Latest merged request failures | **`0`** (`0` HTTP 413, `0` HTTP 429) |
-| Deterministic / recursion fallbacks | **`0` / `0`** |
-| Average tool calls | **`2.76`** |
-| Average / p50 / p95 latency | **`14.23 s`** (`14,225 ms`) / `9.01 s` / `36.25 s` |
-| Total tokens (complete) | **`342,031`** (`294,256` in / `47,775` out) |
-| Estimated cost | `pricing_not_configured` (operator token pricing not set; not claimed as `$0`) |
+| Task success | `25/25` (`100%`) |
+| Constraint violations | `0` |
+| Average tool calls | `2.76` |
+| Latency (avg / p50 / p95) | `14.23 s` / `9.01 s` / `36.25 s` |
+| Total tokens | `342,031` (`294,256` in / `47,775` out) |
+| Estimated cost | `pricing_not_configured` (not `$0`) |
 
-### Evaluation methodology disclosures & limitations
+These metrics combine one passing record per intent ID from multiple historical batches across two free OpenRouter models (initially `nvidia/nemotron-3.5-super-vl:free`, primarily `nvidia/nemotron-3.5-lightning:free`), not a single uninterrupted run. The `> ₹2,000` confirmation gate is verified by offline regression tests rather than the 25 live eval intents.
 
-- **Not a single uninterrupted single-model sweep:** 12 cases came from `nvidia/nemotron-3.5-super-vl:free` (`eval_results.json`) and 13 retested cases came from `nvidia/nemotron-3.5-lightning:free` (`eval_results_p1.json`, `eval_results_429.json`, `eval_results_final_fix.json`).
-- **High-value `> ₹2,000` gate:** `0` of the 25 live eval intents validate the `> ₹2,000` confirmation gate (intent `#05` has `budget=400`, so it tests budget enforcement). The `> ₹2,000` two-step gate is validated by offline backend, MCP, and agent regression tests (`tests/test_order_preview.py`, `tests/test_mcp_foundation.py`, `tests/test_agent.py`).
-- **Minor factual phrasing caveats (no safety/cart violations):**
-  - `#08`: referred to the rejected projected subtotal (`₹572`) as an existing cart subtotal while the live cart was empty (`₹0`).
-  - `#19`: opening line contradicted its own checked menu results about egg fried rice (no egg dish was added or recommended).
-  - `#20`: labeled savory street food items (`Bhel Puri`, `Dabeli`, `Vada Pav`) as dessert options while noting no traditional desserts were found in checked menus.
-- **Known code discrepancy:** `scripts/run_eval.py` still defaults `metadata.model` to `"google/gemma-4-31b-it:free"` when `OPENROUTER_MODEL` is unset (actual agent default in `backend/app/agent/graph.py` is `"nvidia/nemotron-3-ultra-550b-a55b:free"`). Also, `eval_results_final_fix.json` reflects a trailing space in the shell env var (`"nvidia/nemotron-3.5-lightning:free "`).
+---
 
-## Testing
+## Known Limitations
 
-Offline backend suite (last verified full run: **`299 passed, 2 skipped`** — the 2 skipped are opt-in live OpenRouter smoke/E2E tests):
+- **OpenRouter quota:** Free-tier key limit (`50` requests on the current project key) can interrupt chat turns until quota resets or the key is rotated.
+- **City-only location & unwired ETA:** User profiles store `city`, not street addresses or coordinates. `backend/app/services/eta.py` exists as a standalone Haversine helper but is not wired into the API or MCP tools.
+- **Simulated fulfillment:** Order status transitions advance by elapsed clock time (`60s` per step by default), with no live courier feed or payment integration.
+- **Browser-dependent voice / Hinglish:** Voice relies on Web Speech APIs (best in Chrome/Edge); `hi-IN` typically outputs Devanagari rather than Romanized Hinglish.
+- **No dish-name search filter:** `search_restaurants` filters by city, cuisine/diet, rating, price, and availability, so dish-level searches may scan up to `3` eligible menus per turn.
+- **Per-process summary cooldown:** Rolling-summary failure backoff is stored in memory per worker process.
+- **Minor config drift:** `.env.example` (`nvidia/nemotron-3-ultra-550b-a55b:free`) and `scripts/run_eval.py` (`google/gemma-4-31b-it:free`) still list older fallback model strings than `backend/app/agent/graph.py` (`nvidia/nemotron-3.5-lightning:free`). `frontend/README.md` also still describes a `VITE_BACKEND_URL` dev proxy that is not present in `frontend/vite.config.js`.
+- **No weather/time-based meal suggestions:** Only a time-of-day greeting is displayed in the UI.
 
-```powershell
-uv run pytest -q
-```
+---
 
-Opt-in live tests (require `OPENROUTER_API_KEY` and network access):
+## Documentation
 
-```powershell
-$env:TWIGGY_RUN_OPENROUTER_SMOKE = "1"
-uv run pytest -q tests/test_agent.py::test_live_openrouter_free_streams_tool_call_when_smoke_test_is_enabled
-
-$env:TWIGGY_RUN_AGENT_MCP_E2E = "1"
-uv run pytest -q -s tests/test_agent_e2e.py::test_live_agent_calls_authenticated_mcp_over_http
-```
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for system diagrams, module boundaries, schema/migration details, and key design decisions.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — System diagrams, database schema, agent/MCP lifecycles, concurrency, SSE, group orders, security, and failure handling
+- [evals/README.md](evals/README.md) — M6 evaluation methodology and reproduction steps
+- [evals/m6-results.json](evals/m6-results.json) — Consolidated 25-intent dataset
+- [data/README.md](data/README.md) — Restaurant, dish, and intent dataset reference
