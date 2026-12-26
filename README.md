@@ -275,7 +275,6 @@ These metrics combine one passing record per intent ID from multiple historical 
 - **Browser-dependent voice / Hinglish:** Voice relies on Web Speech APIs (best in Chrome/Edge); `hi-IN` typically outputs Devanagari rather than Romanized Hinglish.
 - **No dish-name search filter:** `search_restaurants` filters by city, cuisine/diet, rating, price, and availability, so dish-level searches may scan up to `3` eligible menus per turn.
 - **Per-process summary cooldown:** Rolling-summary failure backoff is stored in memory per worker process.
-- **Minor config drift:** `.env.example` (`nvidia/nemotron-3-ultra-550b-a55b:free`) and `scripts/run_eval.py` (`google/gemma-4-31b-it:free`) still list older fallback model strings than `backend/app/agent/graph.py` (`nvidia/nemotron-3.5-lightning:free`). `frontend/README.md` also still describes a `VITE_BACKEND_URL` dev proxy that is not present in `frontend/vite.config.js`.
 - **No weather/time-based meal suggestions:** Only a time-of-day greeting is displayed in the UI.
 
 ---
